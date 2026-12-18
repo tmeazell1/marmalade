@@ -224,7 +224,7 @@ Phase 1 is **strictly read-only against the media services**—no write calls to
 - [x] `Finding` type: `{ID, Source, Severity, Title, Detail, DedupeKey, FirstSeen, LastSeen}`.
 - [x] Shared HTTP client: timeouts, GET retries with backoff on 5xx/network errors, context propagation, request logging **without** headers/keys.
 - [x] `marmalade check` — runs the §4.6 smoke tests in Go and prints per-service status/version. First real deliverable.
-- [ ] CI pipeline green on every push.
+- [x] CI pipeline configured and passing.
 
 ### 1b. Clients (read-only methods only)
 
@@ -237,7 +237,10 @@ Phase 1 is **strictly read-only against the media services**—no write calls to
 | qBittorrent | `/api/v2/torrents/info` (states like `stalledDL`, `error`, `missingFiles`), `/api/v2/app/version` |
 | Prowlarr | `/api/v1/health`, `/indexerstatus`, `/indexer` |
 
-Test each with `httptest` + sanitized fixtures captured from the mock stack (not your real library).
+The read-only methods are implemented and tested with `httptest` and hand-written
+synthetic responses. Pagination is explicit: callers must fetch subsequent
+pages. Validation against sanitized fixtures from the mock stack remains part of
+the later mock-stack integration work; no real library data is used in tests.
 
 ### 1c. Agent tools and bounded orchestration
 

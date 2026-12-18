@@ -11,6 +11,12 @@ import (
 
 const maxBody = 1 << 20
 
+type StatusError struct {
+	Code int
+}
+
+func (e *StatusError) Error() string { return fmt.Sprintf("service returned HTTP %d", e.Code) }
+
 type Client struct {
 	HTTP    *http.Client
 	Logger  *slog.Logger
@@ -32,6 +38,14 @@ func New(logger *slog.Logger) *Client {
 
 // Do retries only GET requests, and never includes URLs or response bodies in errors or logs.
 func (c *Client) Do(req *http.Request, service string) ([]byte, error) {
+	return c.DoLimit(req, service, maxBody)
+}
+
+// DoLimit behaves like Do, with an explicit maximum response size.
+func (c *Client) DoLimit(req *http.Request, service string, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("invalid response size limit")
+	}
 	attempts := 1
 	if req.Method == http.MethodGet {
 		attempts += c.Retries
@@ -56,7 +70,7 @@ func (c *Client) Do(req *http.Request, service string) ([]byte, error) {
 			}
 			continue
 		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 		_ = resp.Body.Close()
 		if c.Logger != nil {
 			c.Logger.Info("service response", "service", service, "method", req.Method, "status", resp.StatusCode)
@@ -65,12 +79,12 @@ func (c *Client) Do(req *http.Request, service string) ([]byte, error) {
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("service returned HTTP %d", resp.StatusCode)
+			return nil, &StatusError{Code: resp.StatusCode}
 		}
 		if readErr != nil {
 			return nil, fmt.Errorf("could not read service response")
 		}
-		if len(body) > maxBody {
+		if int64(len(body)) > limit {
 			return nil, fmt.Errorf("service response exceeded size limit")
 		}
 		return body, nil

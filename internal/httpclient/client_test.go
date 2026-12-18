@@ -2,6 +2,7 @@ package httpclient
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -19,6 +20,7 @@ func TestRetriesOnlyGETAndRedactsLogs(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
+
 		_, _ = io.WriteString(w, "ok")
 	}))
 	defer server.Close()
@@ -50,5 +52,31 @@ func TestCancellationDuringBackoff(t *testing.T) {
 	req, _ := NewRequest(ctx, http.MethodGet, server.URL, nil)
 	if _, err := client.Do(req, "fake"); err == nil {
 		t.Fatal("canceled request succeeded")
+	}
+}
+
+func TestResponseSizeAndStatusErrors(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/denied" {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, "fake-secret")
+			return
+		}
+		_, _ = io.WriteString(w, strings.Repeat("x", maxBody+1))
+	}))
+	defer server.Close()
+	client := New(nil)
+	req, _ := NewRequest(context.Background(), http.MethodGet, server.URL, nil)
+	if _, err := client.Do(req, "fake"); err == nil {
+		t.Fatal("default body limit was not enforced")
+	}
+	if body, err := client.DoLimit(req, "fake", maxBody+1); err != nil || len(body) != maxBody+1 {
+		t.Fatalf("explicit body limit failed: %v", err)
+	}
+	req, _ = NewRequest(context.Background(), http.MethodGet, server.URL+"/denied?key=fake-secret", nil)
+	_, err := client.Do(req, "fake")
+	var status *StatusError
+	if !errors.As(err, &status) || status.Code != http.StatusForbidden || strings.Contains(err.Error(), "fake-secret") {
+		t.Fatalf("invalid or unredacted status error: %v", err)
 	}
 }

@@ -20,4 +20,17 @@ Each service requires its URL and credentials. OpenAI and ntfy settings are
 optional for `check`; they will be used in later phases. The command exits
 nonzero if any service fails and never prints credentials or request URLs.
 
+## Read-only integration clients
+
+Typed Go clients cover the Phase 1b Sonarr, Radarr, Prowlarr, Jellyfin,
+SABnzbd, and qBittorrent endpoints in `internal/clients`. They are building
+blocks for later agent tools and do not add new CLI commands yet. The clients
+perform no media-service writes; qBittorrent uses a login POST for its session.
+
+Paginated methods return one page, including the service's reported total.
+Sonarr and Radarr use one-based page numbers; Jellyfin and SABnzbd use
+zero-based offsets. Callers must request additional pages when needed. Page
+sizes are limited to 1,000, and response bodies to 32 MiB; oversized responses
+return an error rather than truncated data.
+
 Run local validation with `go vet ./...` and `go test ./...`.

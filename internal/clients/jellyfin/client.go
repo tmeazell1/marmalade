@@ -1,0 +1,108 @@
+package jellyfin
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/tmeazell1/marmalade/internal/clients/api"
+	"github.com/tmeazell1/marmalade/internal/config"
+	"github.com/tmeazell1/marmalade/internal/httpclient"
+)
+
+type Client struct{ api *api.Client }
+
+func New(service config.Service, http *httpclient.Client) (*Client, error) {
+	client, err := api.New("Jellyfin", service, http, api.JellyfinToken)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{api: client}, nil
+}
+
+type SystemInfo struct {
+	ServerName string `json:"ServerName"`
+	Version    string `json:"Version"`
+	ID         string `json:"Id"`
+}
+
+type Item struct {
+	ID            string            `json:"Id"`
+	Name          string            `json:"Name"`
+	Type          string            `json:"Type"`
+	Path          string            `json:"Path"`
+	ProviderIDs   map[string]string `json:"ProviderIds"`
+	SeriesID      string            `json:"SeriesId"`
+	SeasonNumber  *int              `json:"ParentIndexNumber"`
+	EpisodeNumber *int              `json:"IndexNumber"`
+}
+
+type Page struct {
+	Items            []Item `json:"Items"`
+	TotalRecordCount int    `json:"TotalRecordCount"`
+	StartIndex       int    `json:"StartIndex"`
+}
+
+func (p *Page) UnmarshalJSON(data []byte) error {
+	var value struct {
+		Items            []Item `json:"Items"`
+		TotalRecordCount *int   `json:"TotalRecordCount"`
+		StartIndex       int    `json:"StartIndex"`
+	}
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	if value.Items == nil || value.TotalRecordCount == nil {
+		return fmt.Errorf("missing pagination fields")
+	}
+	*p = Page{Items: value.Items, TotalRecordCount: *value.TotalRecordCount, StartIndex: value.StartIndex}
+	return nil
+}
+
+func (c *Client) SystemInfo(ctx context.Context) (SystemInfo, error) {
+	var result SystemInfo
+	if err := c.api.GetJSON(ctx, "/System/Info", nil, &result); err != nil {
+		return result, err
+	}
+	if result.Version == "" {
+		return result, fmt.Errorf("invalid system information response")
+	}
+	return result, nil
+}
+
+func (c *Client) Items(ctx context.Context, start, limit int) (Page, error) {
+	var result Page
+	query, err := api.Offset(start, limit, "startIndex", "limit")
+	if err != nil {
+		return result, err
+	}
+	query.Set("IncludeItemTypes", "Series,Movie")
+	query.Set("Recursive", "true")
+	query.Set("Fields", "ProviderIds,Path")
+	if err := c.api.GetJSON(ctx, "/Items", query, &result); err != nil {
+		return result, err
+	}
+	if result.Items == nil {
+		return result, fmt.Errorf("invalid items response")
+	}
+	return result, nil
+}
+
+func (c *Client) Episodes(ctx context.Context, seriesID string, start, limit int) (Page, error) {
+	var result Page
+	if len(seriesID) == 0 || len(seriesID) > 128 || strings.Trim(seriesID, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != "" {
+		return result, fmt.Errorf("invalid series ID")
+	}
+	query, err := api.Offset(start, limit, "startIndex", "limit")
+	if err != nil {
+		return result, err
+	}
+	if err := c.api.GetJSON(ctx, "/Shows/"+seriesID+"/Episodes", query, &result); err != nil {
+		return result, err
+	}
+	if result.Items == nil {
+		return result, fmt.Errorf("invalid episodes response")
+	}
+	return result, nil
+}
