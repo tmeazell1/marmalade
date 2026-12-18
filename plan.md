@@ -256,7 +256,12 @@ The agent loop should:
 
 The initial agent is read-only and cannot invoke arbitrary HTTP endpoints, execute shell, or write to media applications. Scheduled monitor checks remain deterministic and do not call the LLM by default.
 
-**Progress:** The nine read-only tools, admin-only registry, bounded
+Title search supports Sonarr/Jellyfin series and Radarr/Jellyfin movies,
+returning service-specific candidates and pagination rather than guessing IDs.
+Season-specific episode lookup uses the selected service's series ID and
+reports Sonarr file status or Jellyfin non-missing library entries.
+
+**Progress:** The eleven read-only tools, admin-only registry, bounded
 provider-neutral agent loop, OpenAI adapter, and durable SQLite budget ledger
 are implemented and tested with fake services and a fake model. Results
 disclose pagination and incomplete library scans. The tools currently use the

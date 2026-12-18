@@ -38,9 +38,13 @@ type Season struct {
 }
 
 type Series struct {
-	ID         int        `json:"id"`
-	Title      string     `json:"title"`
-	TVDBID     int        `json:"tvdbId"`
+	ID              int    `json:"id"`
+	Title           string `json:"title"`
+	TVDBID          int    `json:"tvdbId"`
+	Year            int    `json:"year"`
+	AlternateTitles []struct {
+		Title string `json:"title"`
+	} `json:"alternateTitles"`
 	Path       string     `json:"path"`
 	Monitored  bool       `json:"monitored"`
 	Statistics Statistics `json:"statistics"`

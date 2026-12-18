@@ -23,9 +23,12 @@ func New(service config.Service, http *httpclient.Client) (*Client, error) {
 }
 
 type Movie struct {
-	ID        int    `json:"id"`
-	Title     string `json:"title"`
-	TMDBID    int    `json:"tmdbId"`
+	ID              int    `json:"id"`
+	Title           string `json:"title"`
+	TMDBID          int    `json:"tmdbId"`
+	AlternateTitles []struct {
+		Title string `json:"title"`
+	} `json:"alternateTitles"`
 	Path      string `json:"path"`
 	HasFile   bool   `json:"hasFile"`
 	Monitored bool   `json:"monitored"`

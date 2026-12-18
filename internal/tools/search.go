@@ -1,0 +1,217 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode"
+)
+
+type titleMatch struct {
+	ID         string `json:"id"`
+	Title      string `json:"title"`
+	Year       int    `json:"year,omitempty"`
+	ExternalID string `json:"external_id,omitempty"`
+	HasFile    *bool  `json:"has_file,omitempty"`
+	Match      string `json:"match"`
+	rank       int
+}
+
+type searchResult struct {
+	Source  string       `json:"source"`
+	Status  string       `json:"status"`
+	Error   string       `json:"error,omitempty"`
+	Total   *int         `json:"total,omitempty"`
+	HasMore *bool        `json:"has_more,omitempty"`
+	Items   []titleMatch `json:"items,omitempty"`
+}
+
+func normalizeTitle(s string) string {
+	var b strings.Builder
+	space := false
+	for _, c := range s {
+		if unicode.IsLetter(c) || unicode.IsNumber(c) {
+			if space && b.Len() > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteRune(unicode.ToLower(c))
+			space = false
+		} else {
+			space = true
+		}
+	}
+	return b.String()
+}
+
+func titleRank(query, title string, alternates []string) (int, string, bool) {
+	main := normalizeTitle(title)
+	if main == query {
+		return 0, "exact", true
+	}
+	for _, alternate := range alternates {
+		if normalizeTitle(alternate) == query {
+			return 1, "alternate_exact", true
+		}
+	}
+	if strings.Contains(main, query) {
+		return 2, "partial", true
+	}
+	for _, alternate := range alternates {
+		if strings.Contains(normalizeTitle(alternate), query) {
+			return 3, "alternate_partial", true
+		}
+	}
+	return 0, "", false
+}
+
+func pageMatches(source string, matches []titleMatch, page int) searchResult {
+	sort.SliceStable(matches, func(i, j int) bool {
+		if matches[i].rank != matches[j].rank {
+			return matches[i].rank < matches[j].rank
+		}
+		if matches[i].Title != matches[j].Title {
+			return matches[i].Title < matches[j].Title
+		}
+		return matches[i].ID < matches[j].ID
+	})
+	start := (page - 1) * pageSize
+	total := len(matches)
+	if start > total {
+		start = total
+	}
+	end := min(start+pageSize, total)
+	hasMore := end < total
+	return searchResult{Source: source, Status: "ok", Total: &total, HasMore: &hasMore, Items: matches[start:end]}
+}
+
+func (r *Registry) searchTitles(ctx context.Context, raw json.RawMessage) (any, error) {
+	args, err := decode[struct {
+		MediaType string `json:"media_type"`
+		Title     string `json:"title"`
+		Page      int    `json:"page"`
+	}](raw)
+	query := normalizeTitle(args.Title)
+	if err != nil || (args.MediaType != "series" && args.MediaType != "movie") ||
+		query == "" || len([]rune(args.Title)) > 128 || !validPage(args.Page) {
+		return nil, fmt.Errorf("invalid tool arguments")
+	}
+	source := "sonarr"
+	if args.MediaType == "movie" {
+		source = "radarr"
+	}
+	arrResult, arrErr := r.searchArrTitles(ctx, args.MediaType, query, args.Page)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if arrErr != nil {
+		arrResult = searchResult{Source: source, Status: "error", Error: r.text(arrErr.Error())}
+	}
+	jellyResult, jellyErr := r.searchJellyfinTitles(ctx, args.MediaType, strings.TrimSpace(args.Title), args.Page)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if jellyErr != nil {
+		jellyResult = searchResult{Source: "jellyfin", Status: "error", Error: r.text(jellyErr.Error())}
+	}
+	return observed(source+"+jellyfin", struct {
+		MediaType string         `json:"media_type"`
+		Query     string         `json:"query"`
+		Page      int            `json:"page"`
+		Sources   []searchResult `json:"sources"`
+	}{args.MediaType, r.text(args.Title), args.Page, []searchResult{arrResult, jellyResult}}), nil
+}
+
+func (r *Registry) searchArrTitles(ctx context.Context, mediaType, query string, page int) (searchResult, error) {
+	matches := make([]titleMatch, 0)
+	if mediaType == "series" {
+		series, err := r.sonarr.Series(ctx)
+		if err != nil {
+			return searchResult{}, err
+		}
+		for _, item := range series {
+			alternates := make([]string, 0, len(item.AlternateTitles))
+			for _, alt := range item.AlternateTitles {
+				alternates = append(alternates, alt.Title)
+			}
+			rank, match, ok := titleRank(query, item.Title, alternates)
+			if !ok {
+				continue
+			}
+			if item.ID < 1 || item.Title == "" {
+				return searchResult{}, fmt.Errorf("invalid Sonarr series search result")
+			}
+			externalID := ""
+			if item.TVDBID > 0 {
+				externalID = strconv.Itoa(item.TVDBID)
+			}
+			matches = append(matches, titleMatch{ID: strconv.Itoa(item.ID), Title: r.text(item.Title), Year: item.Year, ExternalID: externalID, Match: match, rank: rank})
+		}
+		return pageMatches("sonarr", matches, page), nil
+	}
+	movies, err := r.radarr.Movies(ctx)
+	if err != nil {
+		return searchResult{}, err
+	}
+	for _, item := range movies {
+		alternates := make([]string, 0, len(item.AlternateTitles))
+		for _, alt := range item.AlternateTitles {
+			alternates = append(alternates, alt.Title)
+		}
+		rank, match, ok := titleRank(query, item.Title, alternates)
+		if !ok {
+			continue
+		}
+		if item.ID < 1 || item.Title == "" {
+			return searchResult{}, fmt.Errorf("invalid Radarr movie search result")
+		}
+		externalID := ""
+		if item.TMDBID > 0 {
+			externalID = strconv.Itoa(item.TMDBID)
+		}
+		hasFile := item.HasFile
+		matches = append(matches, titleMatch{ID: strconv.Itoa(item.ID), Title: r.text(item.Title), Year: item.Year, ExternalID: externalID, HasFile: &hasFile, Match: match, rank: rank})
+	}
+	return pageMatches("radarr", matches, page), nil
+}
+
+func (r *Registry) searchJellyfinTitles(ctx context.Context, mediaType, title string, page int) (searchResult, error) {
+	itemType, provider := "Series", "tvdb"
+	if mediaType == "movie" {
+		itemType, provider = "Movie", "tmdb"
+	}
+	start := (page - 1) * pageSize
+	data, err := r.jellyfin.SearchItems(ctx, title, itemType, start, pageSize)
+	if err != nil {
+		return searchResult{}, err
+	}
+	if data.StartIndex != start || len(data.Items) > pageSize || data.TotalRecordCount < 0 ||
+		(len(data.Items) > 0 && start+len(data.Items) > data.TotalRecordCount) ||
+		(len(data.Items) == 0 && start < data.TotalRecordCount) {
+		return searchResult{}, fmt.Errorf("invalid Jellyfin search pagination")
+	}
+	items := make([]titleMatch, 0, len(data.Items))
+	for _, item := range data.Items {
+		if item.ID == "" || item.Name == "" || !strings.EqualFold(item.Type, itemType) {
+			return searchResult{}, fmt.Errorf("invalid Jellyfin title search result")
+		}
+		match := "provider_search"
+		if normalizeTitle(item.Name) == normalizeTitle(title) {
+			match = "exact"
+		} else if strings.Contains(normalizeTitle(item.Name), normalizeTitle(title)) {
+			match = "partial"
+		}
+		externalID := ""
+		for key, value := range item.ProviderIDs {
+			if strings.EqualFold(key, provider) {
+				externalID = r.text(value)
+				break
+			}
+		}
+		items = append(items, titleMatch{ID: r.text(item.ID), Title: r.text(item.Name), Year: item.Year, ExternalID: externalID, Match: match})
+	}
+	hasMore := start+len(items) < data.TotalRecordCount
+	return searchResult{Source: "jellyfin", Status: "ok", Total: &data.TotalRecordCount, HasMore: &hasMore, Items: items}, nil
+}

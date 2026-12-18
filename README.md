@@ -37,11 +37,21 @@ return an error rather than truncated data.
 
 The read-only registry provides service health, download queues, failed
 downloads, missing episodes, disk status, ID-based library comparison, indexer
-status, and episode listings. Calls are restricted to the admin role and
+status, title search, and episode listings. Calls are restricted to the admin role and
 return bounded, timestamped results with pagination or scan-completeness
 information. Chat can also answer general questions and provide manual
 troubleshooting guidance without calling a tool. Claims about the actual
 setup should be checked against tool results; the model may still be wrong.
+
+Title search checks Sonarr and Jellyfin for shows, or Radarr and Jellyfin for
+movies. It returns candidates separately for each service, including available
+external IDs and years; similar names alone do not prove entries are the same.
+Sonarr and Radarr match normalized titles and alternate titles; Jellyfin uses
+its own search. Results are paginated, and a service error or no match does not
+prove an item is absent. Season lookups filter by season before returning
+episodes; Sonarr reports which episodes have files, while Jellyfin reports
+non-missing library episodes. These are service-reported states, not filesystem
+or playback checks.
 
 Set a positive `OPENAI_MONTHLY_BUDGET_USD` and the existing OpenAI key in
 your process environment. `OPENAI_MODEL` is optional and defaults to

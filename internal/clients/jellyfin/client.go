@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/tmeazell1/marmalade/internal/clients/api"
@@ -31,6 +32,7 @@ type Item struct {
 	ID            string            `json:"Id"`
 	Name          string            `json:"Name"`
 	Type          string            `json:"Type"`
+	Year          int               `json:"ProductionYear"`
 	Path          string            `json:"Path"`
 	ProviderIDs   map[string]string `json:"ProviderIds"`
 	SeriesID      string            `json:"SeriesId"`
@@ -89,7 +91,39 @@ func (c *Client) Items(ctx context.Context, start, limit int) (Page, error) {
 	return result, nil
 }
 
+// SearchItems returns one page of Jellyfin's title-search results.
+func (c *Client) SearchItems(ctx context.Context, title, mediaType string, start, limit int) (Page, error) {
+	var result Page
+	if strings.TrimSpace(title) == "" || (mediaType != "Series" && mediaType != "Movie") {
+		return result, fmt.Errorf("invalid item search")
+	}
+	query, err := api.Offset(start, limit, "startIndex", "limit")
+	if err != nil {
+		return result, err
+	}
+	query.Set("IncludeItemTypes", mediaType)
+	query.Set("Recursive", "true")
+	query.Set("Fields", "ProviderIds")
+	query.Set("SearchTerm", title)
+	if err := c.api.GetJSON(ctx, "/Items", query, &result); err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
 func (c *Client) Episodes(ctx context.Context, seriesID string, start, limit int) (Page, error) {
+	return c.episodes(ctx, seriesID, start, limit, nil)
+}
+
+// SeasonEpisodes returns one page of non-missing episodes for a season.
+func (c *Client) SeasonEpisodes(ctx context.Context, seriesID string, season, start, limit int) (Page, error) {
+	if season < 0 {
+		return Page{}, fmt.Errorf("season must be nonnegative")
+	}
+	return c.episodes(ctx, seriesID, start, limit, &season)
+}
+
+func (c *Client) episodes(ctx context.Context, seriesID string, start, limit int, season *int) (Page, error) {
 	var result Page
 	if len(seriesID) == 0 || len(seriesID) > 128 || strings.Trim(seriesID, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != "" {
 		return result, fmt.Errorf("invalid series ID")
@@ -97,6 +131,10 @@ func (c *Client) Episodes(ctx context.Context, seriesID string, start, limit int
 	query, err := api.Offset(start, limit, "startIndex", "limit")
 	if err != nil {
 		return result, err
+	}
+	if season != nil {
+		query.Set("season", strconv.Itoa(*season))
+		query.Set("isMissing", "false")
 	}
 	if err := c.api.GetJSON(ctx, "/Shows/"+seriesID+"/Episodes", query, &result); err != nil {
 		return result, err
