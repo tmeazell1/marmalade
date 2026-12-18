@@ -256,6 +256,17 @@ The agent loop should:
 
 The initial agent is read-only and cannot invoke arbitrary HTTP endpoints, execute shell, or write to media applications. Scheduled monitor checks remain deterministic and do not call the LLM by default.
 
+**Progress:** The nine read-only tools, admin-only registry, bounded
+provider-neutral agent loop, and OpenAI adapter are implemented and tested with
+fake services and a fake model. Results disclose pagination and incomplete
+library scans. The OpenAI adapter requires a durable budget reservation
+implementation; none is provided or wired to a CLI yet. Implement and test
+that budget enforcement before enabling live model calls. The tools currently
+use the Phase 1b clients directly; share deterministic functions with
+`audit` and `watch` as those features are implemented. The loop requires tool
+evidence before answering, but cannot independently guarantee that every
+model-generated claim is correct.
+
 ### 1d. Monitors (deterministic)
 
 | Monitor | Signal | Severity |

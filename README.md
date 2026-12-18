@@ -33,4 +33,20 @@ zero-based offsets. Callers must request additional pages when needed. Page
 sizes are limited to 1,000, and response bodies to 32 MiB; oversized responses
 return an error rather than truncated data.
 
+## Agent tools (in development)
+
+The read-only registry provides service health, download queues, failed
+downloads, missing episodes, disk status, ID-based library comparison, indexer
+status, and episode listings. Calls are restricted to the admin role and
+return bounded, timestamped results with pagination or scan-completeness
+information. Configured credentials are redacted; service titles and other
+operational details can still be private and require care.
+
+The bounded agent loop and OpenAI adapter are tested with fakes only. The
+adapter requires a durable, fail-closed budget implementation, which is not
+implemented yet, and no chat command is wired up. Do not enable live model
+calls until budget enforcement, model configuration, and data-sharing choices
+are in place. Model output may still be incorrect and must be checked against
+its sources.
+
 Run local validation with `go vet ./...` and `go test ./...`.
