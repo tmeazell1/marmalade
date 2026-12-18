@@ -1,0 +1,8 @@
+.env
+config.yaml
+*.db
+*.sqlite
+*.log
+/bin/
+/marmalade
+/marmalade.exe

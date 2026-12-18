@@ -1,0 +1,105 @@
+package config
+
+import (
+	"fmt"
+	"io"
+	"log/slog"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Secret redacts its value when formatted or logged.
+type Secret string
+
+func (s Secret) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, "[REDACTED]") }
+func (s Secret) LogValue() slog.Value       { return slog.StringValue("[REDACTED]") }
+func (s Secret) MarshalJSON() ([]byte, error) {
+	return []byte(`"[REDACTED]"`), nil
+}
+
+type Service struct {
+	URL      string
+	APIKey   Secret
+	Username string
+	Password Secret
+}
+
+type Config struct {
+	Sonarr, Radarr, Prowlarr, Jellyfin, SABnzbd, QBittorrent Service
+	OpenAIKey                                                Secret
+	OpenAIMonthlyBudgetUSD                                   float64
+	NtfyTopic                                                string
+}
+
+var names = map[string]bool{
+	"SONARR_URL": true, "RADARR_URL": true, "PROWLARR_URL": true,
+	"JELLYFIN_URL": true, "QBITORRENT_URL": true, "SABNZBD_URL": true,
+	"OPENAI_API_KEY": true, "SONARR_API_KEY": true, "RADARR_API_KEY": true,
+	"PROWLARR_API_KEY": true, "JELLYFIN_API_KEY": true, "SABNZBD_API_KEY": true,
+	"QBITORRENT_USER": true, "QBITORRENT_PASSWORD": true,
+	"NTFY_TOPIC": true, "OPENAI_MONTHLY_BUDGET_USD": true,
+}
+
+// Load reads an optional YAML mapping and overlays process environment variables.
+// It never loads an environment file.
+func Load(path string, lookup func(string) (string, bool)) (Config, error) {
+	values := make(map[string]string)
+	if path != "" {
+		f, err := os.Open(path)
+		if err != nil {
+			return Config{}, fmt.Errorf("open config: %w", err)
+		}
+		defer func() { _ = f.Close() }()
+		if err := yaml.NewDecoder(f).Decode(&values); err != nil {
+			// YAML parse errors can include the contents of a secret-bearing file.
+			return Config{}, fmt.Errorf("invalid YAML configuration")
+		}
+		for name := range values {
+			if !names[name] {
+				return Config{}, fmt.Errorf("unknown configuration variable %q", name)
+			}
+		}
+	}
+	for name := range names {
+		if value, ok := lookup(name); ok {
+			values[name] = value
+		}
+	}
+	var budget float64
+	if value := values["OPENAI_MONTHLY_BUDGET_USD"]; value != "" {
+		var err error
+		budget, err = strconv.ParseFloat(value, 64)
+		if err != nil || budget <= 0 || budget != budget || budget > 1e9 {
+			return Config{}, fmt.Errorf("OPENAI_MONTHLY_BUDGET_USD must be a positive finite number")
+		}
+	}
+	return Config{
+		Sonarr:      Service{URL: values["SONARR_URL"], APIKey: Secret(values["SONARR_API_KEY"])},
+		Radarr:      Service{URL: values["RADARR_URL"], APIKey: Secret(values["RADARR_API_KEY"])},
+		Prowlarr:    Service{URL: values["PROWLARR_URL"], APIKey: Secret(values["PROWLARR_API_KEY"])},
+		Jellyfin:    Service{URL: values["JELLYFIN_URL"], APIKey: Secret(values["JELLYFIN_API_KEY"])},
+		SABnzbd:     Service{URL: values["SABNZBD_URL"], APIKey: Secret(values["SABNZBD_API_KEY"])},
+		QBittorrent: Service{URL: values["QBITORRENT_URL"], Username: values["QBITORRENT_USER"], Password: Secret(values["QBITORRENT_PASSWORD"])},
+		OpenAIKey:   Secret(values["OPENAI_API_KEY"]), OpenAIMonthlyBudgetUSD: budget,
+		NtfyTopic: values["NTFY_TOPIC"],
+	}, nil
+}
+
+func (s Service) Validate(passwordAuth bool) error {
+	u, err := url.Parse(s.URL)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("invalid or missing service URL (expected HTTP(S) base URL without credentials, query, or fragment)")
+	}
+	if passwordAuth {
+		if strings.TrimSpace(s.Username) == "" || s.Password == "" {
+			return fmt.Errorf("missing username or password")
+		}
+	} else if s.APIKey == "" {
+		return fmt.Errorf("missing API key")
+	}
+	return nil
+}
