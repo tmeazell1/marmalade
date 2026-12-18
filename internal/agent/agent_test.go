@@ -79,7 +79,7 @@ func TestAgentUsesToolResultsAndRedacts(t *testing.T) {
 	}
 }
 
-func TestAgentRejectsInvalidCallsAndUngroundedAnswers(t *testing.T) {
+func TestAgentRejectsInvalidCallsAndEmptyAnswers(t *testing.T) {
 	cases := []struct {
 		name     string
 		role     tools.Role
@@ -91,7 +91,7 @@ func TestAgentRejectsInvalidCallsAndUngroundedAnswers(t *testing.T) {
 		{"id", tools.Admin, toolCall("../bad", "get_service_health", `{}`), "unauthorized"},
 		{"secret", tools.Admin, toolCall("call_1", "get_service_health", `{"service":"fake-secret"}`), "unauthorized"},
 		{"malformed", tools.Admin, toolCall("call_1", "get_service_health", `{`), "tool get_service_health failed"},
-		{"no_evidence", tools.Admin, Message{Role: "assistant", Content: "Everything is healthy."}, "evidence-based"},
+		{"empty_answer", tools.Admin, Message{Role: "assistant", Content: " \n "}, "empty answer"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -97,7 +97,8 @@ func (c *Client) Complete(ctx context.Context, input agent.Request) (agent.Messa
 		Messages            []message `json:"messages"`
 		Tools               []tool    `json:"tools"`
 		MaxCompletionTokens int       `json:"max_completion_tokens"`
-	}{c.model, messages, toolList, input.MaxOutputTokens})
+		ReasoningEffort     string    `json:"reasoning_effort"`
+	}{c.model, messages, toolList, input.MaxOutputTokens, "none"})
 	if err != nil || len(payload) > 256*1024 {
 		return agent.Message{}, fmt.Errorf("invalid or oversized model request")
 	}

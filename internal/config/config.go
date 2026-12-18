@@ -31,6 +31,7 @@ type Service struct {
 type Config struct {
 	Sonarr, Radarr, Prowlarr, Jellyfin, SABnzbd, QBittorrent Service
 	OpenAIKey                                                Secret
+	OpenAIModel                                              string
 	OpenAIMonthlyBudgetUSD                                   float64
 	NtfyTopic                                                string
 }
@@ -38,7 +39,7 @@ type Config struct {
 var names = map[string]bool{
 	"SONARR_URL": true, "RADARR_URL": true, "PROWLARR_URL": true,
 	"JELLYFIN_URL": true, "QBITORRENT_URL": true, "SABNZBD_URL": true,
-	"OPENAI_API_KEY": true, "SONARR_API_KEY": true, "RADARR_API_KEY": true,
+	"OPENAI_API_KEY": true, "OPENAI_MODEL": true, "SONARR_API_KEY": true, "RADARR_API_KEY": true,
 	"PROWLARR_API_KEY": true, "JELLYFIN_API_KEY": true, "SABNZBD_API_KEY": true,
 	"QBITORRENT_USER": true, "QBITORRENT_PASSWORD": true,
 	"NTFY_TOPIC": true, "OPENAI_MONTHLY_BUDGET_USD": true,
@@ -85,7 +86,8 @@ func Load(path string, lookup func(string) (string, bool)) (Config, error) {
 		SABnzbd:     Service{URL: values["SABNZBD_URL"], APIKey: Secret(values["SABNZBD_API_KEY"])},
 		QBittorrent: Service{URL: values["QBITORRENT_URL"], Username: values["QBITORRENT_USER"], Password: Secret(values["QBITORRENT_PASSWORD"])},
 		OpenAIKey:   Secret(values["OPENAI_API_KEY"]), OpenAIMonthlyBudgetUSD: budget,
-		NtfyTopic: values["NTFY_TOPIC"],
+		OpenAIModel: values["OPENAI_MODEL"],
+		NtfyTopic:   values["NTFY_TOPIC"],
 	}, nil
 }
 

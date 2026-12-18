@@ -33,20 +33,63 @@ zero-based offsets. Callers must request additional pages when needed. Page
 sizes are limited to 1,000, and response bodies to 32 MiB; oversized responses
 return an error rather than truncated data.
 
-## Agent tools (in development)
+## Read-only chat
 
 The read-only registry provides service health, download queues, failed
 downloads, missing episodes, disk status, ID-based library comparison, indexer
 status, and episode listings. Calls are restricted to the admin role and
 return bounded, timestamped results with pagination or scan-completeness
-information. Configured credentials are redacted; service titles and other
-operational details can still be private and require care.
+information. Chat can also answer general questions and provide manual
+troubleshooting guidance without calling a tool. Claims about the actual
+setup should be checked against tool results; the model may still be wrong.
 
-The bounded agent loop and OpenAI adapter are tested with fakes only. The
-adapter requires a durable, fail-closed budget implementation, which is not
-implemented yet, and no chat command is wired up. Do not enable live model
-calls until budget enforcement, model configuration, and data-sharing choices
-are in place. Model output may still be incorrect and must be checked against
-its sources.
+Set a positive `OPENAI_MONTHLY_BUDGET_USD` and the existing OpenAI key in
+your process environment. `OPENAI_MODEL` is optional and defaults to
+`gpt-6-luna`; other models are rejected until they have an approved budget
+pricing profile. Then, in your own PowerShell terminal:
+
+```powershell
+go run .\cmd\marmalade budget
+go run .\cmd\marmalade chat
+go run .\cmd\marmalade serve
+```
+
+In the terminal chat, `/clear` clears the in-memory conversation and `/quit`
+exits. Web chat listens only at `http://127.0.0.1:8787`; use Ctrl+C to stop it.
+It is a local admin interface without user authentication: do not expose or
+forward it to other machines. Anyone with local access to the interface can
+use its read-only tools. Conversations are kept only in memory and cleared
+when the process exits.
+
+Each model call reserves a conservative maximum cost in a local SQLite ledger;
+settled usage is charged conservatively rather than as an exact invoice. The
+default ledger is `%APPDATA%\marmalade\budget.sqlite` on Windows. Use the same
+ledger for every Marmalade process; `--budget-db` can select an alternative
+path. Settled usage resets by UTC month and the limit only covers calls using
+that ledger. Keep the ledger and its sidecar files outside the repository. An
+interrupted or unaccounted request keeps its reservation across months until
+reconciled; `budget` displays unsettled reservation IDs. To reconcile, stop all
+Marmalade chat processes, verify the cost in OpenAI's usage records, and wait at
+least five minutes after the reservation. Then record the verified amount:
+
+```powershell
+go run .\cmd\marmalade budget --reconcile 123 --verified-cost 0.01 --confirm
+```
+
+Replace the example ID and amount with the verified values; do not guess zero
+when the charge is uncertain. With the current output limit, each request
+reserves about $0.473 until settled, so a very small monthly allowance may
+prevent requests even when their eventual cost would be lower.
+
+The pricing profile is based on published GPT-6 Luna pricing as of December
+2026, with a conservative allowance for long context and cache writes. Prices
+can change: update and verify the profile before using a more expensive rate.
+The ledger is an estimate, not an account-wide billing guarantee; keep the
+OpenAI hard limit enabled as an independent safeguard.
+
+Chat sends the user's prompt and selected service results to OpenAI. Configured
+credentials are redacted, but titles, paths, and other operational details may
+still be private; do not enter credentials into chat. Model output may be
+incorrect and must be checked against its sources.
 
 Run local validation with `go vet ./...` and `go test ./...`.

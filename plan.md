@@ -257,15 +257,14 @@ The agent loop should:
 The initial agent is read-only and cannot invoke arbitrary HTTP endpoints, execute shell, or write to media applications. Scheduled monitor checks remain deterministic and do not call the LLM by default.
 
 **Progress:** The nine read-only tools, admin-only registry, bounded
-provider-neutral agent loop, and OpenAI adapter are implemented and tested with
-fake services and a fake model. Results disclose pagination and incomplete
-library scans. The OpenAI adapter requires a durable budget reservation
-implementation; none is provided or wired to a CLI yet. Implement and test
-that budget enforcement before enabling live model calls. The tools currently
-use the Phase 1b clients directly; share deterministic functions with
-`audit` and `watch` as those features are implemented. The loop requires tool
-evidence before answering, but cannot independently guarantee that every
-model-generated claim is correct.
+provider-neutral agent loop, OpenAI adapter, and durable SQLite budget ledger
+are implemented and tested with fake services and a fake model. Results
+disclose pagination and incomplete library scans. The tools currently use the
+Phase 1b clients directly; share deterministic functions with
+`audit` and `watch` as those features are implemented. General questions and
+manual troubleshooting guidance can be answered without a tool call. The model
+is instructed to use tool evidence for claims about the actual setup, but the
+loop cannot independently guarantee that every model-generated claim is correct.
 
 ### 1d. Monitors (deterministic)
 
@@ -296,8 +295,8 @@ Match on **external IDs, not titles**: Sonarr `tvdbId` ↔ Jellyfin `ProviderIds
 Output: a table + JSON report; "library integrity %" = matched items / total items (nice dashboard number later).
 
 ### 1f. Chat interface, notifications + state
-- [ ] `marmalade chat` CLI for development and direct admin use.
-- [ ] Minimal mobile-friendly web chat (`marmalade serve`) as the intended primary interface. During local development bind to loopback; before any remote access, require authentication and TLS (directly or through a trusted private network/reverse proxy). Keep the OpenAI key and service keys on the server.
+- [x] `marmalade chat` CLI for development and direct admin use.
+- [ ] Minimal mobile-friendly web chat (`marmalade serve`) as the intended primary interface. A loopback-only, unauthenticated admin prototype exists; before any remote access, require authentication and TLS (directly or through a trusted private network/reverse proxy). Keep the OpenAI key and service keys on the server.
 - [ ] Persist conversations and tool-call summaries in SQLite with a retention setting. Avoid storing secrets or unnecessary raw logs.
 - [ ] `notify`: stdout, **ntfy** (single HTTP POST — easy), optional Discord webhook (no bot needed, just a URL).
 - [ ] `store`: SQLite tables `findings`, `runs`. Enables dedupe, history, and trend queries.
