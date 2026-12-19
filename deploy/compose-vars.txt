@@ -1,0 +1,1 @@
+# Explicitly empty Compose interpolation file; no project environment file is loaded.

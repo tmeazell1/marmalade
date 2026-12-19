@@ -21,6 +21,8 @@ jobs:
       - run: go vet ./...
       - run: go test ./...
       - run: go build ./cmd/marmalade
+      - run: docker compose --env-file compose-vars.txt -f docker-compose.dev.yml -p marmalade-test config --quiet
+        working-directory: deploy
       - uses: golangci/golangci-lint-action@v8
         with:
           version: latest

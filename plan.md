@@ -205,6 +205,15 @@ Exit criteria: all six return JSON / `200`. Record which ones need a tunnel. **T
 
 `deploy/docker-compose.dev.yml` runs real Sonarr, Radarr, Prowlarr, Jellyfin, SABnzbd, qBittorrent (LinuxServer.io images) with **fake/royalty-free test media**. Benefits: develop agent tools and future write-operations safely, run integration tests in CI, let hiring managers run a demo without your server, and later inject faults (stop a container, corrupt a filename). Build it in Phase 1; it is a strong DevOps signal. Agent tests use a fake model adapter by default; live API evaluations must be explicitly opted into and budgeted.
 
+**Progress:** An isolated, opt-in Sonarr/Jellyfin Compose stack and an
+authenticated API smoke test are available; setup instructions are in the
+README. Both containers have started and served local HTTP requests; the
+authenticated smoke test and media scanning still need validation after
+test-service setup. The fixture is a fictional, non-playable `.strm` entry. The other four services,
+automated provisioning, and CI integration remain future work. Scripted-model
+scenarios cover ambiguity, pagination, missing IDs, service failure, and a
+blocked unauthorized action; they do not measure real model behavior.
+
 ## 5. Phase 1 — Read-only tools and agentic chat MVP
 
 **Goal:** ask Marmalade a natural-language question, let it use read-only tools to investigate real services, and get an answer grounded in returned data. Keep a CLI for development, diagnostics, and automation.

@@ -103,3 +103,47 @@ still be private; do not enter credentials into chat. Model output may be
 incorrect and must be checked against its sources.
 
 Run local validation with `go vet ./...` and `go test ./...`.
+
+## Local test stack
+
+The default Go tests use synthetic HTTP services and scripted model responses;
+they never need Docker, real media-service credentials, or OpenAI. The scenario
+tests exercise ambiguous titles, missing IDs, service failures, pagination,
+and rejection of an unauthorized action suggested by hostile title data.
+Scripted responses test application behavior, not a live model's judgment.
+
+An optional isolated Sonarr/Jellyfin stack provides a real API smoke test.
+Start Docker Desktop, then from the repository root run:
+
+```powershell
+docker compose --env-file .\deploy\compose-vars.txt -f .\deploy\docker-compose.dev.yml -p marmalade-test up -d
+```
+
+Always include the explicit `--env-file`: it prevents Compose from loading the
+repository's `.env`. The stack uses dedicated named volumes, loopback-only ports,
+and read-only synthetic media fixtures. Its Docker network permits outbound
+traffic, so disable online metadata providers during setup.
+The `.strm` fixture points to an intentionally unavailable local address; it is
+not playable media. The stack does not connect to your existing services.
+
+On first startup, finish Sonarr setup at `http://127.0.0.1:18989` and Jellyfin
+setup at `http://127.0.0.1:18096`, using new credentials solely for this test
+stack. In Jellyfin, add a TV library at `/media` and disable online metadata
+providers. Obtain API keys from each test service's settings, then set these
+variables **in your own terminal** without sharing their values:
+
+```powershell
+$env:MARMALADE_DEVSTACK = "1"
+$env:MARMALADE_DEVSTACK_SONARR_KEY = "<test Sonarr API key>"
+$env:MARMALADE_DEVSTACK_JELLYFIN_KEY = "<test Jellyfin API key>"
+go test ./internal/integration -run TestLocalContainerStack -count=1 -v
+```
+
+The opt-in test checks authenticated status endpoints on those fixed loopback
+ports; it does not yet verify media scanning or exercise writes. To unset the
+test variables and stop the containers while retaining their configuration:
+
+```powershell
+Remove-Item Env:\MARMALADE_DEVSTACK, Env:\MARMALADE_DEVSTACK_SONARR_KEY, Env:\MARMALADE_DEVSTACK_JELLYFIN_KEY
+docker compose --env-file .\deploy\compose-vars.txt -f .\deploy\docker-compose.dev.yml -p marmalade-test down
+```
