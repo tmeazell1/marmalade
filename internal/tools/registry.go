@@ -47,7 +47,9 @@ type Registry struct {
 	sabnzbd     *sabnzbd.Client
 	qbittorrent *qbittorrent.Client
 	redact      func(string) string
-	entries     map[string]entry
+	entries     map[string]registered
+	// ceiling is the highest permission tier that may be listed or executed.
+	ceiling Tier
 }
 
 // New requires valid configuration for each supported service.
@@ -73,7 +75,11 @@ func New(cfg config.Config, http *httpclient.Client) (*Registry, error) {
 		return nil, fmt.Errorf("qBittorrent configuration: %w", err)
 	}
 	r.redact = cfg.Redactor()
-	r.register()
+	r.ceiling = TierRead
+	r.entries = map[string]registered{}
+	if err := r.register(); err != nil {
+		return nil, fmt.Errorf("tool registration: %w", err)
+	}
 	return r, nil
 }
 
@@ -86,6 +92,9 @@ func (r *Registry) Definitions(role Role) []Definition {
 	}
 	result := make([]Definition, 0, len(r.entries))
 	for _, tool := range r.entries {
+		if !r.permitted(tool) {
+			continue
+		}
 		def := tool.definition
 		def.Parameters = bytes.Clone(def.Parameters)
 		result = append(result, def)
@@ -102,6 +111,9 @@ func (r *Registry) Execute(ctx context.Context, role Role, name string, args jso
 	tool, ok := r.entries[name]
 	if !ok {
 		return nil, fmt.Errorf("unknown tool")
+	}
+	if !r.permitted(tool) {
+		return nil, fmt.Errorf("tool not permitted by policy")
 	}
 	if len(args) == 0 || len(args) > maxArguments {
 		return nil, fmt.Errorf("invalid tool arguments")

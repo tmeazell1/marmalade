@@ -14,6 +14,7 @@ import (
 
 	"github.com/tmeazell1/marmalade/internal/clients/arr"
 	"github.com/tmeazell1/marmalade/internal/finding"
+	"github.com/tmeazell1/marmalade/internal/obs"
 	"github.com/tmeazell1/marmalade/internal/services"
 )
 
@@ -45,7 +46,31 @@ type Result struct {
 	Findings []finding.Finding
 	// Completed lists the scopes that were fully checked.
 	Completed []string
-	Errors    []string
+	// Errors are human-readable summaries of Failures.
+	Errors   []string
+	Failures []Failure
+}
+
+// Failure records a check that did not complete.
+type Failure struct {
+	Check  string
+	Status obs.Status
+}
+
+// Status summarizes how completely the monitors observed the system.
+// Findings from a Partial or Failed run say nothing about the unchecked scopes.
+func (r Result) Status() obs.Status {
+	if len(r.Failures) == 0 {
+		return obs.Complete
+	}
+	if len(r.Completed) > 0 {
+		return obs.Partial
+	}
+	statuses := make([]obs.Status, 0, len(r.Failures))
+	for _, f := range r.Failures {
+		statuses = append(statuses, f.Status)
+	}
+	return obs.Worst(statuses...)
 }
 
 type run struct {
@@ -97,6 +122,12 @@ func (r *run) add(scope, source string, severity finding.Severity, id, title, de
 
 func (r *run) fail(check string, err error) {
 	r.result.Errors = append(r.result.Errors, check+": "+err.Error())
+	r.result.Failures = append(r.result.Failures, Failure{Check: check, Status: obs.Classify(err)})
+}
+
+func (r *run) partial(check, message string) {
+	r.result.Errors = append(r.result.Errors, check+": "+message)
+	r.result.Failures = append(r.result.Failures, Failure{Check: check, Status: obs.Partial})
 }
 
 func (r *run) complete(scope string) { r.result.Completed = append(r.result.Completed, scope) }
@@ -200,7 +231,7 @@ func (r *run) sabHistory(ctx context.Context) {
 			return
 		}
 	}
-	r.result.Errors = append(r.result.Errors, fmt.Sprintf("%s: only the newest %d history entries were checked", scope, maxPages*historyPageSize))
+	r.partial(scope, fmt.Sprintf("only the newest %d history entries were checked", maxPages*historyPageSize))
 }
 
 func (r *run) torrents(ctx context.Context, downloadIDs map[string]bool) {

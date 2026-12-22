@@ -93,6 +93,97 @@ func TestBudgetFailurePreventsNetworkCalls(t *testing.T) {
 	}
 }
 
+func TestMalformedProviderResponsesNeverYieldAnswers(t *testing.T) {
+	good := `"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"hi"}}]`
+	cases := map[string]string{
+		"zero prompt tokens":     `{` + good + `,"usage":{"prompt_tokens":0,"completion_tokens":1}}`,
+		"negative completion":    `{` + good + `,"usage":{"prompt_tokens":5,"completion_tokens":-1}}`,
+		"missing completion":     `{` + good + `,"usage":{"prompt_tokens":5}}`,
+		"null usage":             `{` + good + `,"usage":null}`,
+		"truncated json":         `{"choices":[{"finish_reason":"stop"`,
+		"two choices":            `{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"a"}},{"finish_reason":"stop","message":{"role":"assistant","content":"b"}}],"usage":{"prompt_tokens":5,"completion_tokens":1}}`,
+		"length cut off":         `{"choices":[{"finish_reason":"length","message":{"role":"assistant","content":"partial"}}],"usage":{"prompt_tokens":5,"completion_tokens":1}}`,
+		"tool_calls without any": `{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"x"}}],"usage":{"prompt_tokens":5,"completion_tokens":1}}`,
+		"non-function call":      `{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"c","type":"shell","function":{"name":"x","arguments":"{}"}}]}}],"usage":{"prompt_tokens":5,"completion_tokens":1}}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			budget := &fakeBudget{}
+			client, err := New("fake-key", "fake-model", budget, &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := client.Complete(context.Background(), request())
+			if err == nil || response.Content != "" || len(response.ToolCalls) != 0 {
+				t.Fatalf("malformed response produced a result: %+v %v", response, err)
+			}
+			// Unusable usage keeps the reservation; usable usage is settled even when the answer is rejected.
+			unusableUsage := strings.Contains(name, "tokens") || strings.Contains(name, "completion") || name == "null usage" || name == "truncated json"
+			if unusableUsage && budget.settled != 0 {
+				t.Fatalf("unusable usage was settled: %+v", budget)
+			}
+			if !unusableUsage && budget.settled != 1 {
+				t.Fatalf("billable request was not settled: %+v", budget)
+			}
+		})
+	}
+}
+
+func TestCancelledOrFailedTransportKeepsReservationWithoutLeakingKey(t *testing.T) {
+	for name, failure := range map[string]error{
+		"cancelled": context.Canceled,
+		"transport": errors.New("dial failed for Bearer fake-key"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			budget := &fakeBudget{}
+			client, err := New("fake-key", "fake-model", budget, &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+				return nil, failure
+			})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.Complete(context.Background(), request())
+			if err == nil || strings.Contains(err.Error(), "fake-key") || budget.reserved != 1 || budget.settled != 0 {
+				t.Fatalf("unsafe failure handling: %v %+v", err, budget)
+			}
+		})
+	}
+}
+
+type failingSettlement struct{ fakeBudget }
+
+func (b *failingSettlement) Settle(context.Context, Usage) error {
+	return errors.New("database is locked")
+}
+
+func TestSettlementFailureDiscardsTheAnswer(t *testing.T) {
+	budget := &failingSettlement{}
+	reserve := budgetFunc(func(ctx context.Context, model string, n, max int) (Reservation, error) {
+		if _, err := budget.Reserve(ctx, model, n, max); err != nil {
+			return nil, err
+		}
+		return budget, nil
+	})
+	client, err := New("fake-key", "fake-model", reserve, &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"hi"}}],"usage":{"prompt_tokens":5,"completion_tokens":1}}`))}, nil
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := client.Complete(context.Background(), request())
+	if err == nil || !strings.Contains(err.Error(), "settlement") || response.Content != "" {
+		t.Fatalf("answer was returned despite unaccounted usage: %+v %v", response, err)
+	}
+}
+
+type budgetFunc func(context.Context, string, int, int) (Reservation, error)
+
+func (f budgetFunc) Reserve(ctx context.Context, model string, n, max int) (Reservation, error) {
+	return f(ctx, model, n, max)
+}
+
 func TestFailedOrUnaccountedRequestsKeepReservation(t *testing.T) {
 	for _, response := range []struct {
 		name   string

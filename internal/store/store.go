@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/tmeazell1/marmalade/internal/dbmigrate"
 	"github.com/tmeazell1/marmalade/internal/finding"
+	"github.com/tmeazell1/marmalade/internal/obs"
 	_ "modernc.org/sqlite"
 )
 
@@ -23,22 +25,10 @@ const (
 
 type Store struct{ db *sql.DB }
 
-func Open(path string) (*Store, error) {
-	if path == "" {
-		return nil, fmt.Errorf("state database path is required")
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return nil, fmt.Errorf("could not create state directory: %w", err)
-	}
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		return nil, fmt.Errorf("could not open state database: %w", err)
-	}
-	db.SetMaxOpenConns(1)
-	for _, statement := range []string{
-		`PRAGMA busy_timeout=10000`,
-		`PRAGMA journal_mode=WAL`,
-		`PRAGMA secure_delete=ON`,
+// migrations are append-only. Version 1 is the Phase 1 schema (idempotent so it
+// adopts existing databases); later versions must only add to it.
+var migrations = []dbmigrate.Step{
+	{
 		`CREATE TABLE IF NOT EXISTS findings (
 			dedupe_key TEXT PRIMARY KEY,
 			scope TEXT NOT NULL,
@@ -75,11 +65,39 @@ func Open(path string) (*Store, error) {
 			tools TEXT NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS exchanges_created ON exchanges(created_at)`,
+	},
+	{
+		// Correlation ID and overall outcome, so a failed or partial run can be diagnosed.
+		`ALTER TABLE runs ADD COLUMN run_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE runs ADD COLUMN status TEXT NOT NULL DEFAULT ''`,
+	},
+}
+
+func Open(path string) (*Store, error) {
+	if path == "" {
+		return nil, fmt.Errorf("state database path is required")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, fmt.Errorf("could not create state directory: %w", err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, fmt.Errorf("could not open state database: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	for _, statement := range []string{
+		`PRAGMA busy_timeout=10000`,
+		`PRAGMA journal_mode=WAL`,
+		`PRAGMA secure_delete=ON`,
 	} {
 		if _, err := db.Exec(statement); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("could not initialize state database: %w", err)
 		}
+	}
+	if err := dbmigrate.Apply(context.Background(), db, migrations); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("could not initialize state database: %w", err)
 	}
 	return &Store{db: db}, nil
 }
@@ -265,13 +283,13 @@ func (s *Store) MarkNotified(ctx context.Context, events []Event, now time.Time)
 	return tx.Commit()
 }
 
-func (s *Store) RecordRun(ctx context.Context, started, finished time.Time, findings int, checkErrors []string) error {
+func (s *Store) RecordRun(ctx context.Context, runID string, started, finished time.Time, findings int, status obs.Status, checkErrors []string) error {
 	encoded, err := json.Marshal(checkErrors)
 	if err != nil {
 		return fmt.Errorf("could not encode run errors: %w", err)
 	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO runs(started_at, finished_at, findings, errors) VALUES(?, ?, ?, ?)`,
-		started.UnixMilli(), finished.UnixMilli(), findings, string(encoded)); err != nil {
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO runs(run_id, started_at, finished_at, findings, status, errors) VALUES(?, ?, ?, ?, ?, ?)`,
+		runID, started.UnixMilli(), finished.UnixMilli(), findings, string(status), string(encoded)); err != nil {
 		return fmt.Errorf("could not record run: %w", err)
 	}
 	return nil

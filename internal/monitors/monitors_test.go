@@ -12,6 +12,7 @@ import (
 
 	"github.com/tmeazell1/marmalade/internal/config"
 	"github.com/tmeazell1/marmalade/internal/httpclient"
+	"github.com/tmeazell1/marmalade/internal/obs"
 	"github.com/tmeazell1/marmalade/internal/services"
 )
 
@@ -94,14 +95,39 @@ func keys(result Result) []string {
 
 func TestHealthyStackCompletesEveryScope(t *testing.T) {
 	result := Run(context.Background(), testClients(t, healthyRoutes()), Options{Tracker: memoryTracker{}, StallAfter: 15 * time.Minute})
-	if len(result.Findings) != 0 || len(result.Errors) != 0 {
-		t.Fatalf("unexpected findings %v errors %v", keys(result), result.Errors)
+	if len(result.Findings) != 0 || len(result.Errors) != 0 || result.Status() != obs.Complete {
+		t.Fatalf("unexpected findings %v errors %v status %s", keys(result), result.Errors, result.Status())
 	}
 	for _, scope := range []string{"reachability:jellyfin", "health:sonarr", "queue:radarr", "stalled:sonarr", "stalled:sabnzbd",
 		"stalled:qbittorrent", "failed:sabnzbd", "failed:qbittorrent", "indexers:prowlarr", "disk"} {
 		if !slices.Contains(result.Completed, scope) {
 			t.Errorf("scope %q not completed", scope)
 		}
+	}
+}
+
+func TestExpiredRunIsATimeoutNotAnOutage(t *testing.T) {
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	result := Run(ctx, testClients(t, healthyRoutes()), Options{})
+	if result.Status() != obs.Timeout || len(result.Findings) != 0 || len(result.Completed) != 0 {
+		t.Fatalf("expired run: status %s findings %v completed %v", result.Status(), keys(result), result.Completed)
+	}
+}
+
+func TestTruncatedHistoryIsPartialAndNotResolvable(t *testing.T) {
+	routes := healthyRoutes()
+	routes["/sabnzbd/api?history"] = `{"history":{"noofslots":5000,"slots":[{"nzo_id":"a","name":"Fake","status":"Completed"}]}}`
+	result := Run(context.Background(), testClients(t, routes), Options{})
+	if result.Status() != obs.Partial || slices.Contains(result.Completed, "failed:sabnzbd") {
+		t.Fatalf("truncated history looked complete: %s %v", result.Status(), result.Completed)
+	}
+	var found bool
+	for _, f := range result.Failures {
+		found = found || (f.Check == "failed:sabnzbd" && f.Status == obs.Partial)
+	}
+	if !found {
+		t.Fatalf("truncation was not recorded: %+v", result.Failures)
 	}
 }
 
@@ -127,6 +153,9 @@ func TestFaultsAreReportedAndOutagesLeaveScopesOpen(t *testing.T) {
 		"indexers:prowlarr|4", "queue:sonarr|abc", "reachability:radarr|unreachable"}
 	if !slices.Equal(keys(first), want) {
 		t.Fatalf("first run findings = %v", keys(first))
+	}
+	if first.Status() != obs.Partial || len(first.Failures) == 0 || first.Failures[0].Check != "reachability:radarr" || first.Failures[0].Status != obs.Failed {
+		t.Fatalf("an outage must be a partial run: %s %+v", first.Status(), first.Failures)
 	}
 	for _, scope := range first.Completed {
 		if strings.HasSuffix(scope, ":radarr") && scope != "reachability:radarr" || scope == "disk" {

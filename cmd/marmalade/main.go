@@ -44,15 +44,19 @@ type options struct {
 	reconcileID int64
 	cost        string
 	confirm     bool
+	month       string
 
 	jsonOutput bool
+
+	live     bool
+	scenario string
 
 	interval, stallAfter     time.Duration
 	notify, once, testNotify bool
 	healthAddr               string
 }
 
-var commands = []string{"check", "audit", "chat", "serve", "watch", "budget"}
+var commands = []string{"check", "audit", "chat", "serve", "watch", "budget", "eval"}
 
 func parseOptions(command string, args []string, errOut io.Writer) (options, bool) {
 	var o options
@@ -60,6 +64,12 @@ func parseOptions(command string, args []string, errOut io.Writer) (options, boo
 	flags.SetOutput(errOut)
 	flags.StringVar(&o.configPath, "config", "", "optional YAML configuration path")
 	switch command {
+	case "eval":
+		flags.BoolVar(&o.live, "live", false, "send synthetic scenarios to the configured OpenAI model (costs money)")
+		flags.BoolVar(&o.confirm, "confirm", false, "confirm a live run after reviewing its worst-case cost")
+		flags.StringVar(&o.scenario, "scenario", "", "run only this scenario ID")
+		flags.BoolVar(&o.jsonOutput, "json", false, "write a JSON report")
+		flags.StringVar(&o.budgetPath, "budget-db", "", "budget database path (default: user configuration directory)")
 	case "audit":
 		flags.BoolVar(&o.jsonOutput, "json", false, "write a JSON report")
 	case "chat", "serve":
@@ -81,6 +91,7 @@ func parseOptions(command string, args []string, errOut io.Writer) (options, boo
 		flags.Int64Var(&o.reconcileID, "reconcile", 0, "ID of a reservation to reconcile")
 		flags.StringVar(&o.cost, "verified-cost", "", "verified USD cost for reconciliation")
 		flags.BoolVar(&o.confirm, "confirm", false, "confirm the amount was verified")
+		flags.StringVar(&o.month, "month", "", "UTC month (for example 2026-12) for the usage report (default: current)")
 	}
 	if err := flags.Parse(args); err != nil {
 		return o, false
@@ -106,7 +117,7 @@ func dataPath(path, name string) (string, error) {
 
 func runIO(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) int {
 	if len(args) == 0 || !slices.Contains(commands, args[0]) {
-		report(errOut, "Usage: marmalade check|audit|chat|serve|watch|budget [options]")
+		report(errOut, "Usage: marmalade check|audit|chat|serve|watch|budget|eval [options]")
 		return 2
 	}
 	command := args[0]
@@ -126,6 +137,8 @@ func runIO(ctx context.Context, args []string, in io.Reader, out, errOut io.Writ
 	}
 	client := httpclient.New(slog.New(slog.NewTextHandler(errOut, &slog.HandlerOptions{Level: level})))
 	switch command {
+	case "eval":
+		return runEval(ctx, cfg, o, out, errOut)
 	case "audit":
 		return runAudit(ctx, cfg, client, o, out, errOut)
 	case "watch":
@@ -218,6 +231,15 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 				report(errOut, "Could not write reservation:", err)
 				return 1
 			}
+		}
+		month, usage, err := ledger.Usage(ctx, o.month)
+		if err != nil {
+			report(errOut, "Budget error:", err)
+			return 2
+		}
+		if err := writeUsage(out, month, usage); err != nil {
+			report(errOut, "Could not write usage:", err)
+			return 1
 		}
 		return 0
 	}

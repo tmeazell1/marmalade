@@ -23,8 +23,8 @@ const jellyEpisodesSchema = `{"type":"object","properties":{"series_id":{"type":
 const searchTitlesSchema = `{"type":"object","properties":{"media_type":{"type":"string","enum":["series","movie"]},"title":{"type":"string","minLength":1,"maxLength":128},"page":{"type":"integer","minimum":1,"maximum":1000000}},"required":["media_type","title","page"],"additionalProperties":false}`
 const seasonEpisodesSchema = `{"type":"object","properties":{"service":{"type":"string","enum":["sonarr","jellyfin"]},"series_id":{"type":"string","minLength":1,"maxLength":128},"season":{"type":"integer","minimum":0,"maximum":10000},"page":{"type":"integer","minimum":1,"maximum":1000000}},"required":["service","series_id","season","page"],"additionalProperties":false}`
 
-func (r *Registry) register() {
-	r.entries = map[string]entry{
+func (r *Registry) register() error {
+	return r.add(TierRead, map[string]entry{
 		"get_service_health":    {Definition{"get_service_health", "Get service health or connectivity; a reachable service is not necessarily healthy.", json.RawMessage(serviceSchema)}, r.serviceHealth},
 		"get_download_queue":    {Definition{"get_download_queue", "Get one page of download queue items.", json.RawMessage(downloadSchema)}, r.downloadQueue},
 		"get_failed_downloads":  {Definition{"get_failed_downloads", "Get failed downloads from one history page or qBittorrent's current torrents; results are not exhaustive if more pages exist.", json.RawMessage(failedSchema)}, r.failedDownloads},
@@ -36,7 +36,7 @@ func (r *Registry) register() {
 		"get_jellyfin_episodes": {Definition{"get_jellyfin_episodes", "Get one page of Jellyfin episodes for a Jellyfin series ID.", json.RawMessage(jellyEpisodesSchema)}, r.jellyfinEpisodes},
 		"search_titles":         {Definition{"search_titles", "Search Sonarr and Jellyfin for a series title, or Radarr and Jellyfin for a movie title. Returns per-service matches and pagination; service errors or no match do not prove absence. IDs belong to their reported service.", json.RawMessage(searchTitlesSchema)}, r.searchTitles},
 		"get_season_episodes":   {Definition{"get_season_episodes", "Get one season of episodes by a series ID returned by the specified service. Sonarr reports files; Jellyfin lists non-missing library episodes. Paginated.", json.RawMessage(seasonEpisodesSchema)}, r.seasonEpisodes},
-	}
+	})
 }
 
 type serviceArgs struct {

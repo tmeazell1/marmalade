@@ -7,9 +7,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"time"
 
 	"github.com/tmeazell1/marmalade/internal/agent/openai"
+	"github.com/tmeazell1/marmalade/internal/dbmigrate"
 	_ "modernc.org/sqlite"
 )
 
@@ -24,10 +26,49 @@ const (
 
 func SupportsModel(model string) bool { return model == modelName }
 
+// MaxReservationUSD is the most one model request can reserve for the given output limit.
+func MaxReservationUSD(maxOutputTokens int) float64 {
+	return float64(maxInputTokens*inputNanoPerToken+int64(maxOutputTokens)*outputNanoPerToken) / 1e9
+}
+
 type Ledger struct {
 	db       *sql.DB
 	maxNanos int64
 	now      func() time.Time
+}
+
+// How a reservation was settled. Provider-reported usage has token counts;
+// operator-verified amounts come from a manual reconciliation and do not.
+const (
+	outcomeProvider = "provider_usage"
+	outcomeExceeded = "exceeded"
+	outcomeVerified = "operator_verified"
+)
+
+// migrations are append-only. Version 1 is the original schema (idempotent so
+// it adopts existing ledgers); later versions must only add to it.
+var migrations = []dbmigrate.Step{
+	{
+		`CREATE TABLE IF NOT EXISTS reservations (
+			id INTEGER PRIMARY KEY,
+			month TEXT NOT NULL,
+			model TEXT NOT NULL,
+			amount_nano INTEGER NOT NULL CHECK(amount_nano >= 0),
+			output_limit INTEGER NOT NULL,
+			state TEXT NOT NULL CHECK(state IN ('reserved','settled')),
+			created_at TEXT NOT NULL,
+			input_tokens INTEGER,
+			output_tokens INTEGER
+		)`,
+		`CREATE INDEX IF NOT EXISTS reservations_month ON reservations(month)`,
+	},
+	{
+		`ALTER TABLE reservations ADD COLUMN settled_at TEXT`,
+		`ALTER TABLE reservations ADD COLUMN outcome TEXT`,
+		// Earlier rows cannot distinguish an over-limit settlement; token counts show their source.
+		`UPDATE reservations SET outcome = 'provider_usage' WHERE state = 'settled' AND input_tokens IS NOT NULL`,
+		`UPDATE reservations SET outcome = 'operator_verified' WHERE state = 'settled' AND input_tokens IS NULL`,
+	},
 }
 
 func Open(path string, monthlyUSD float64) (*Ledger, error) {
@@ -42,25 +83,13 @@ func Open(path string, monthlyUSD float64) (*Ledger, error) {
 		return nil, fmt.Errorf("could not open budget database: %w", err)
 	}
 	db.SetMaxOpenConns(1)
-	for _, statement := range []string{
-		`PRAGMA busy_timeout=10000`,
-		`CREATE TABLE IF NOT EXISTS reservations (
-			id INTEGER PRIMARY KEY,
-			month TEXT NOT NULL,
-			model TEXT NOT NULL,
-			amount_nano INTEGER NOT NULL CHECK(amount_nano >= 0),
-			output_limit INTEGER NOT NULL,
-			state TEXT NOT NULL CHECK(state IN ('reserved','settled')),
-			created_at TEXT NOT NULL,
-			input_tokens INTEGER,
-			output_tokens INTEGER
-		)`,
-		`CREATE INDEX IF NOT EXISTS reservations_month ON reservations(month)`,
-	} {
-		if _, err := db.Exec(statement); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("could not initialize budget database: %w", err)
-		}
+	if _, err := db.Exec(`PRAGMA busy_timeout=10000`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("could not initialize budget database: %w", err)
+	}
+	if err := dbmigrate.Apply(context.Background(), db, migrations); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("could not initialize budget database: %w", err)
 	}
 	return &Ledger{db: db, maxNanos: int64(math.Floor(monthlyUSD * 1e9)), now: time.Now}, nil
 }
@@ -120,9 +149,13 @@ func (r *reservation) Settle(ctx context.Context, usage openai.Usage) error {
 	if exceeded && amount <= r.ledger.maxNanos {
 		amount = r.ledger.maxNanos + 1
 	}
-	month := r.ledger.now().UTC().Format("2006-01")
-	result, err := r.ledger.db.ExecContext(ctx, `UPDATE reservations SET month=?, amount_nano=?, state='settled', input_tokens=?, output_tokens=? WHERE id=? AND state='reserved'`,
-		month, amount, usage.InputTokens, usage.OutputTokens, r.id)
+	outcome := outcomeProvider
+	if exceeded {
+		outcome = outcomeExceeded
+	}
+	now := r.ledger.now().UTC()
+	result, err := r.ledger.db.ExecContext(ctx, `UPDATE reservations SET month=?, amount_nano=?, state='settled', input_tokens=?, output_tokens=?, settled_at=?, outcome=? WHERE id=? AND state='reserved'`,
+		now.Format("2006-01"), amount, usage.InputTokens, usage.OutputTokens, now.Format(time.RFC3339Nano), outcome, r.id)
 	if err != nil {
 		return fmt.Errorf("budget settlement failed; reservation retained: %w", err)
 	}
@@ -180,9 +213,9 @@ func (l *Ledger) Reconcile(ctx context.Context, id int64, costUSD float64) error
 	nanos := int64(math.Ceil(costUSD * 1e9))
 	now := l.now().UTC()
 	month := now.Format("2006-01")
-	result, err := l.db.ExecContext(ctx, `UPDATE reservations SET month=?, amount_nano=?, state='settled'
+	result, err := l.db.ExecContext(ctx, `UPDATE reservations SET month=?, amount_nano=?, state='settled', settled_at=?, outcome=?
 		WHERE id=? AND state='reserved' AND julianday(created_at) <= julianday(?)`,
-		month, nanos, id, now.Add(-5*time.Minute).Format(time.RFC3339Nano))
+		month, nanos, now.Format(time.RFC3339Nano), outcomeVerified, id, now.Add(-5*time.Minute).Format(time.RFC3339Nano))
 	if err != nil {
 		return fmt.Errorf("could not reconcile reservation: %w", err)
 	}
@@ -191,6 +224,57 @@ func (l *Ledger) Reconcile(ctx context.Context, id int64, costUSD float64) error
 		return fmt.Errorf("reservation is not pending, does not exist, or is less than five minutes old")
 	}
 	return nil
+}
+
+// ModelUsage summarizes settled requests for one model in one UTC month.
+// Token counts cover only provider-reported usage; operator-verified
+// reconciliations have no token data, so totals understate usage by them.
+// EstimatedUSD is the ledger's conservative charge, not an invoice.
+type ModelUsage struct {
+	Model            string
+	Requests         int
+	ProviderReported int
+	OperatorVerified int
+	OverReservation  int
+	InputTokens      int64
+	OutputTokens     int64
+	EstimatedUSD     float64
+}
+
+var monthPattern = regexp.MustCompile(`^\d{4}-(0[1-9]|1[0-2])$`)
+
+// Usage returns settled usage by model for a UTC month ("2006-01"; empty means the current month).
+func (l *Ledger) Usage(ctx context.Context, month string) (string, []ModelUsage, error) {
+	if month == "" {
+		month = l.now().UTC().Format("2006-01")
+	}
+	if !monthPattern.MatchString(month) {
+		return "", nil, fmt.Errorf("month must look like 2006-01")
+	}
+	rows, err := l.db.QueryContext(ctx, `SELECT model, COUNT(*),
+		COALESCE(SUM(outcome IN ('provider_usage','exceeded')), 0),
+		COALESCE(SUM(outcome = 'operator_verified'), 0),
+		COALESCE(SUM(outcome = 'exceeded'), 0),
+		COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(amount_nano), 0)
+		FROM reservations WHERE state = 'settled' AND month = ? GROUP BY model ORDER BY model`, month)
+	if err != nil {
+		return "", nil, fmt.Errorf("could not read usage: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var usage []ModelUsage
+	for rows.Next() {
+		var u ModelUsage
+		var nanos int64
+		if err := rows.Scan(&u.Model, &u.Requests, &u.ProviderReported, &u.OperatorVerified, &u.OverReservation, &u.InputTokens, &u.OutputTokens, &nanos); err != nil {
+			return "", nil, fmt.Errorf("could not read usage: %w", err)
+		}
+		u.EstimatedUSD = float64(nanos) / 1e9
+		usage = append(usage, u)
+	}
+	if err := rows.Err(); err != nil {
+		return "", nil, fmt.Errorf("could not read usage: %w", err)
+	}
+	return month, usage, nil
 }
 
 func (l *Ledger) Status(ctx context.Context) (Status, error) {

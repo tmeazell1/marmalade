@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tmeazell1/marmalade/internal/obs"
 	"github.com/tmeazell1/marmalade/internal/tools"
 )
 
@@ -19,6 +20,9 @@ type ToolCall struct {
 }
 
 type ToolTrace struct {
+	// ID and TurnID correlate this call with logs and traces; they carry no private data.
+	ID         string `json:"id"`
+	TurnID     string `json:"turn_id"`
 	Name       string `json:"name"`
 	Source     string `json:"source,omitempty"`
 	Status     string `json:"status"`
@@ -115,6 +119,7 @@ func (s *Session) ask(ctx context.Context, role tools.Role, userText string, tra
 		return "", ctx.Err()
 	}
 	a := s.agent
+	ctx = obs.With(ctx, obs.Turn, obs.NewID())
 	if len(userText) == 0 || len(userText) > 4096 || strings.TrimSpace(userText) == "" {
 		return "", fmt.Errorf("invalid user message")
 	}
@@ -142,7 +147,7 @@ func (s *Session) ask(ctx context.Context, role tools.Role, userText string, tra
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		response, err := a.model.Complete(ctx, Request{Messages: messages, Tools: definitions, MaxOutputTokens: a.limits.MaxOutputTokens})
+		response, err := a.model.Complete(obs.With(ctx, obs.Model, obs.NewID()), Request{Messages: messages, Tools: definitions, MaxOutputTokens: a.limits.MaxOutputTokens})
 		if err != nil {
 			if ctx.Err() != nil {
 				return "", ctx.Err()
@@ -180,7 +185,8 @@ func (s *Session) ask(ctx context.Context, role tools.Role, userText string, tra
 		messages = append(messages, response)
 		for _, call := range response.ToolCalls {
 			started := time.Now()
-			result, err := a.registry.Execute(ctx, role, call.Name, call.Arguments)
+			toolID := obs.NewID()
+			result, err := a.registry.Execute(obs.With(ctx, obs.Tool, toolID), role, call.Name, call.Arguments)
 			var args struct {
 				Service string `json:"service"`
 			}
@@ -188,7 +194,7 @@ func (s *Session) ask(ctx context.Context, role tools.Role, userText string, tra
 			if json.Unmarshal(call.Arguments, &args) == nil {
 				source = traceSource(args.Service)
 			}
-			trace := ToolTrace{Name: a.registry.Redact(call.Name), Source: a.registry.Redact(source), Status: "failed", DurationMS: time.Since(started).Milliseconds()}
+			trace := ToolTrace{ID: toolID, TurnID: obs.ID(ctx, obs.Turn), Name: a.registry.Redact(call.Name), Source: a.registry.Redact(source), Status: "failed", DurationMS: time.Since(started).Milliseconds()}
 			if err != nil {
 				if traces != nil {
 					*traces = append(*traces, trace)

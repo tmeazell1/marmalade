@@ -12,6 +12,7 @@ import (
 	"github.com/tmeazell1/marmalade/internal/finding"
 	"github.com/tmeazell1/marmalade/internal/httpclient"
 	"github.com/tmeazell1/marmalade/internal/monitors"
+	"github.com/tmeazell1/marmalade/internal/obs"
 	"github.com/tmeazell1/marmalade/internal/reconcile"
 	"github.com/tmeazell1/marmalade/internal/services"
 )
@@ -19,10 +20,13 @@ import (
 const auditTimeout = 10 * time.Minute
 
 type auditReport struct {
-	GeneratedAt time.Time            `json:"generated_at"`
-	Integrity   *reconcile.Integrity `json:"integrity"`
-	Findings    []finding.Finding    `json:"findings"`
-	Errors      []string             `json:"errors"`
+	GeneratedAt time.Time `json:"generated_at"`
+	// Status is Complete only when every check finished; findings from a
+	// partial run say nothing about the checks that did not finish.
+	Status    obs.Status           `json:"status"`
+	Integrity *reconcile.Integrity `json:"integrity"`
+	Findings  []finding.Finding    `json:"findings"`
+	Errors    []string             `json:"errors"`
 }
 
 func runAudit(ctx context.Context, cfg config.Config, client *httpclient.Client, o options, out, errOut io.Writer) int {
@@ -38,7 +42,11 @@ func runAudit(ctx context.Context, cfg config.Config, client *httpclient.Client,
 	inputs, errs := reconcile.Collect(ctx, clients)
 	library := reconcile.Compare(inputs)
 
-	result := auditReport{GeneratedAt: now, Integrity: library.Integrity,
+	status := checks.Status()
+	if len(errs) > 0 && status == obs.Complete {
+		status = obs.Partial
+	}
+	result := auditReport{GeneratedAt: now, Status: status, Integrity: library.Integrity,
 		Findings: append(checks.Findings, library.Findings...), Errors: append(checks.Errors, errs...)}
 	for i := range result.Findings {
 		result.Findings[i].FirstSeen, result.Findings[i].LastSeen = now, now
@@ -100,6 +108,9 @@ func writeAudit(out io.Writer, r auditReport) error {
 			return err
 		}
 	} else if _, err := fmt.Fprintln(out, "\nLibrary integrity: unavailable (libraries were not fully read)"); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(out, "Audit status: %s\n", r.Status); err != nil {
 		return err
 	}
 	if len(r.Errors) > 0 {

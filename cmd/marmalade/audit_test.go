@@ -59,6 +59,10 @@ func TestAuditAndWatchOnce(t *testing.T) {
 	if report.Integrity == nil || report.Integrity.Total != 1 || len(report.Findings) != 2 || strings.Contains(out.String(), "api-key-value") {
 		t.Fatalf("unexpected report: %s", out.String())
 	}
+	// The synthetic Sonarr/Radarr/Jellyfin stack answers every check, so the audit is complete.
+	if report.Status != "complete" {
+		t.Fatalf("audit status = %q", report.Status)
+	}
 
 	state := filepath.Join(t.TempDir(), "state.sqlite")
 	for i, want := range []bool{true, false} {

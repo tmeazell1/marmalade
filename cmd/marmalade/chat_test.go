@@ -36,8 +36,14 @@ func TestChatStartsWithoutLiveRequests(t *testing.T) {
 	out.Reset()
 	errOut.Reset()
 	code = runIO(context.Background(), []string{"budget", "--budget-db", path}, strings.NewReader(""), &out, &errOut)
-	if code != 0 || !strings.Contains(out.String(), "Monthly limit: $1.00") {
+	if code != 0 || !strings.Contains(out.String(), "Monthly limit: $1.00") || !strings.Contains(out.String(), "No settled requests.") {
 		t.Fatalf("budget failed: code=%d output=%s error=%s", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	code = runIO(context.Background(), []string{"budget", "--budget-db", path, "--month", "2026-13"}, strings.NewReader(""), &out, &errOut)
+	if code != 2 || !strings.Contains(errOut.String(), "month") {
+		t.Fatalf("invalid month was accepted: code=%d error=%s", code, errOut.String())
 	}
 	out.Reset()
 	errOut.Reset()

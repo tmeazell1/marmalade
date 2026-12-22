@@ -2,11 +2,14 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/tmeazell1/marmalade/internal/finding"
+	"github.com/tmeazell1/marmalade/internal/obs"
 )
 
 func open(t *testing.T) *Store {
@@ -65,6 +68,70 @@ func TestUnannouncedFindingResolvesSilently(t *testing.T) {
 	}
 	if events, err := s.Pending(ctx, time.Now(), time.Hour); err != nil || len(events) != 0 {
 		t.Fatalf("events = %v, %v", events, err)
+	}
+}
+
+func TestPhase1DatabaseUpgradesInPlaceAndNewerOnesAreRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	old, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The exact Phase 1 schema: no user_version, no run_id or status columns.
+	for _, statement := range []string{
+		`CREATE TABLE findings (dedupe_key TEXT PRIMARY KEY, scope TEXT NOT NULL, source TEXT NOT NULL, severity TEXT NOT NULL,
+			title TEXT NOT NULL, detail TEXT NOT NULL, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, notified_at INTEGER,
+			escalated INTEGER NOT NULL DEFAULT 0, resolved_at INTEGER, resolve_notified INTEGER NOT NULL DEFAULT 0)`,
+		`CREATE TABLE runs (id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL, finished_at INTEGER NOT NULL, findings INTEGER NOT NULL, errors TEXT NOT NULL)`,
+		`CREATE TABLE progress (key TEXT PRIMARY KEY, value TEXT NOT NULL, since INTEGER NOT NULL, seen INTEGER NOT NULL)`,
+		`CREATE TABLE exchanges (id INTEGER PRIMARY KEY, conversation TEXT NOT NULL, created_at INTEGER NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL, tools TEXT NOT NULL)`,
+		`INSERT INTO findings VALUES ('disk|/x', 'disk', 'sonarr', 'warning', 'Low disk', 'detail', 1, 2, 3, 0, NULL, 0)`,
+		`INSERT INTO runs VALUES (1, 10, 20, 1, '[]')`,
+	} {
+		if _, err := old.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	var title, runID string
+	if err := s.db.QueryRow(`SELECT title FROM findings`).Scan(&title); err != nil || title != "Low disk" {
+		t.Fatalf("finding lost in upgrade: %q %v", title, err)
+	}
+	if err := s.db.QueryRow(`SELECT run_id FROM runs WHERE id = 1`).Scan(&runID); err != nil || runID != "" {
+		t.Fatalf("old run not preserved with default: %q %v", runID, err)
+	}
+	if err := s.RecordRun(ctx, "abc123", time.Now(), time.Now(), 2, obs.Partial, []string{"check: failed"}); err != nil {
+		t.Fatal(err)
+	}
+	var status string
+	if err := s.db.QueryRow(`SELECT status FROM runs WHERE run_id = 'abc123'`).Scan(&status); err != nil || status != "partial" {
+		t.Fatalf("run outcome not stored: %q %v", status, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopening is idempotent, and a database from a newer release is refused untouched.
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`PRAGMA user_version = 99`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "newer") {
+		t.Fatalf("newer database accepted: %v", err)
 	}
 }
 

@@ -2,9 +2,11 @@ package httpclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"time"
 )
@@ -16,6 +18,17 @@ type StatusError struct {
 }
 
 func (e *StatusError) Error() string { return fmt.Sprintf("service returned HTTP %d", e.Code) }
+
+// TimeoutError reports a request that ran out of time. Its message is the
+// same generic text as other transport failures, so it cannot leak URLs.
+type TimeoutError struct{}
+
+func (*TimeoutError) Error() string { return "request failed or timed out" }
+
+func isTimeout(err error) bool {
+	var netErr net.Error
+	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
+}
 
 type Client struct {
 	HTTP    *http.Client
@@ -56,6 +69,9 @@ func (c *Client) DoLimit(req *http.Request, service string, limit int64) ([]byte
 			select {
 			case <-req.Context().Done():
 				timer.Stop()
+				if isTimeout(req.Context().Err()) {
+					return nil, &TimeoutError{}
+				}
 				return nil, fmt.Errorf("request canceled or timed out")
 			case <-timer.C:
 			}
@@ -66,6 +82,9 @@ func (c *Client) DoLimit(req *http.Request, service string, limit int64) ([]byte
 				c.Logger.Warn("service request failed", "service", service, "method", req.Method)
 			}
 			if req.Context().Err() != nil || attempt == attempts-1 {
+				if isTimeout(err) || isTimeout(req.Context().Err()) {
+					return nil, &TimeoutError{}
+				}
 				return nil, fmt.Errorf("request failed or timed out")
 			}
 			continue

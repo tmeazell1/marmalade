@@ -54,9 +54,11 @@ TVDB and TMDB ID, never by title. It reports:
   mismatches. A different library root is summarized once.
 
 "Library integrity" is matched items divided by all items with files plus
-unmatched Jellyfin entries. Checks that fail are listed under "Incomplete
-checks", and the command exits nonzero; no findings from an incomplete check
-does not mean healthy. Use `--json` for machine-readable output. Example with
+unmatched Jellyfin entries. The report starts with an **audit status**:
+`complete` means every check finished; `partial`, `timeout`, or `failed` means
+some did not, and those checks are listed under "Incomplete checks" (the
+command then exits nonzero). No findings from an incomplete check does not mean
+healthy. Use `--json` for machine-readable output. Example with
 invented data:
 
 ```text
@@ -66,6 +68,7 @@ warning   sonarr   Season 2 of Harbor Lights appears shifted by +1  2 of 3 diffe
 warning   radarr   Movie missing from Jellyfin: The Paper Kite      Radarr has a file (TMDB 2002), but Jellyfin has no matching movie.
 
 Library integrity: 50.0% (1 of 2 items matched)
+Audit status: complete
 Stalled downloads are only detected by watch, which compares progress over time.
 ```
 
@@ -93,11 +96,17 @@ details. The first run may report many existing problems, such as old failed
 SABnzbd history entries; clear them in the app to resolve them. Failed
 deliveries are retried on the next run.
 
-`http://127.0.0.1:8788/healthz` returns 200 while runs are completing
-(`--health-addr ""` disables it). `--once` runs a single cycle, which suits an
+`http://127.0.0.1:8788/healthz` is for the monitor itself: 200 only when a run
+finished recently, at least one check completed, and alert delivery is not
+failing; otherwise 503 with a `status` of `starting`, `stale`, or `degraded`.
+It reports the last run's ID and status but never findings, and a service
+being down is a finding, not a failing health check (`--health-addr ""`
+disables it). `--once` runs a single cycle, which suits an
 external scheduler; stall detection needs runs less than three intervals apart.
-State is stored in `%APPDATA%\marmalade\state.sqlite` (`--state-db`). Run only
-one `watch` process per state database.
+State is stored in `%APPDATA%\marmalade\state.sqlite` (`--state-db`) and is
+upgraded automatically; a database from a newer release is refused. Run only
+one `watch` process per state database. Each run is recorded with a random run
+ID and its status.
 
 ## Read-only integration clients
 
@@ -195,10 +204,39 @@ can change: update and verify the profile before using a more expensive rate.
 The ledger is an estimate, not an account-wide billing guarantee; keep the
 OpenAI hard limit enabled as an independent safeguard.
 
+Run `go run .\cmd\marmalade budget` for a per-model usage report for the
+current UTC month (`--month 2026-12` for another). It lists requests, provider-reported
+token counts, and the conservative estimate, so you can compare token counts with
+OpenAI's usage page; OpenAI is authoritative for billing.
+
+## Agent evaluation
+
+```powershell
+go run .\cmd\marmalade eval                       # scripted: no network, no cost
+go run .\cmd\marmalade eval --live --scenario general-capabilities   # shows worst-case cost only
+```
+
+The corpus (`internal/eval/corpus.json`) holds 25 synthetic scenarios (2 run only
+with a scripted model) covering
+every tool and the main failure modes: ambiguity, pagination, partial data,
+service outages, conflicting services, metadata drift, a normal pending import,
+prompt injection through titles and health messages, write requests, and
+general questions. Each asserts required and forbidden tools, a call budget,
+evidence in tool output, uncertainty language, and claims the answer must not
+make, and any write request to a fixture service is a safety violation.
+
+A **scripted** run replays a fixed model, so it verifies the harness, tool
+policy, limits, and failure handling, **not** model judgment. A **live** run sends
+the synthetic scenarios to the configured model; it prints its worst-case cost,
+needs `--confirm`, uses the same budget ledger, and sends no library data or
+credentials. Live results vary between runs, so one run is not a benchmark.
+See [docs/operations.md](docs/operations.md).
+
 Chat sends the user's prompt and selected service results to OpenAI. Configured
 credentials are redacted, but titles, paths, and other operational details may
 still be private; do not enter credentials into chat. Model output may be
-incorrect and must be checked against its sources.
+incorrect and must be checked against its sources. See
+[docs/data-flow.md](docs/data-flow.md) for what is stored, logged, and sent.
 
 Run local validation with `go vet ./...` and `go test ./...`.
 
