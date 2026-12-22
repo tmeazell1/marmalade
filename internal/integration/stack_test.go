@@ -12,7 +12,8 @@ import (
 	"github.com/tmeazell1/marmalade/internal/httpclient"
 )
 
-func TestLocalContainerStack(t *testing.T) {
+func localStackServices(t *testing.T) (config.Service, config.Service) {
+	t.Helper()
 	if os.Getenv("MARMALADE_DEVSTACK") != "1" {
 		t.Skip("set MARMALADE_DEVSTACK=1 to test the isolated local container stack")
 	}
@@ -21,12 +22,18 @@ func TestLocalContainerStack(t *testing.T) {
 	if sonarrKey == "" || jellyfinKey == "" {
 		t.Fatal("both isolated-stack API keys are required")
 	}
+	return config.Service{URL: "http://127.0.0.1:18989", APIKey: config.Secret(sonarrKey)},
+		config.Service{URL: "http://127.0.0.1:18096", APIKey: config.Secret(jellyfinKey)}
+}
+
+func TestLocalContainerStack(t *testing.T) {
+	sonarrService, jellyfinService := localStackServices(t)
 	client := httpclient.New(nil)
-	sonarrClient, err := sonarr.New(config.Service{URL: "http://127.0.0.1:18989", APIKey: config.Secret(sonarrKey)}, client)
+	sonarrClient, err := sonarr.New(sonarrService, client)
 	if err != nil {
 		t.Fatal(err)
 	}
-	jellyfinClient, err := jellyfin.New(config.Service{URL: "http://127.0.0.1:18096", APIKey: config.Secret(jellyfinKey)}, client)
+	jellyfinClient, err := jellyfin.New(jellyfinService, client)
 	if err != nil {
 		t.Fatal(err)
 	}

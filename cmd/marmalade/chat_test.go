@@ -17,11 +17,21 @@ func TestChatStartsWithoutLiveRequests(t *testing.T) {
 	t.Setenv("OPENAI_MODEL", "")
 	t.Setenv("OPENAI_MONTHLY_BUDGET_USD", "1")
 	t.Setenv("NTFY_TOPIC", "")
+	t.Setenv("MARMALADE_HISTORY_DAYS", "")
+	t.Setenv("MARMALADE_WATCH_INTERVAL", "")
 	path := filepath.Join(t.TempDir(), "budget.sqlite")
+	state := filepath.Join(t.TempDir(), "state.sqlite")
 	var out, errOut strings.Builder
-	code := runIO(context.Background(), []string{"chat", "--budget-db", path}, strings.NewReader("/quit\n"), &out, &errOut)
+	code := runIO(context.Background(), []string{"chat", "--budget-db", path, "--state-db", state}, strings.NewReader("/quit\n"), &out, &errOut)
 	if code != 0 || !strings.Contains(out.String(), "Read-only chat") {
 		t.Fatalf("chat failed: code=%d error=%s", code, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	t.Setenv("MARMALADE_WEB_PASSWORD", "")
+	code = runIO(context.Background(), []string{"serve", "--budget-db", path, "--state-db", state}, strings.NewReader(""), &out, &errOut)
+	if code != 1 || !strings.Contains(errOut.String(), "MARMALADE_WEB_PASSWORD") {
+		t.Fatalf("serve without a password was accepted: code=%d error=%s", code, errOut.String())
 	}
 	out.Reset()
 	errOut.Reset()

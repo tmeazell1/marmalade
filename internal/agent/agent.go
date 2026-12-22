@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/tmeazell1/marmalade/internal/tools"
 )
@@ -15,6 +16,13 @@ type ToolCall struct {
 	ID        string
 	Name      string
 	Arguments json.RawMessage
+}
+
+type ToolTrace struct {
+	Name       string `json:"name"`
+	Source     string `json:"source,omitempty"`
+	Status     string `json:"status"`
+	DurationMS int64  `json:"duration_ms"`
 }
 
 type Message struct {
@@ -90,6 +98,16 @@ func (a *Agent) Run(ctx context.Context, role tools.Role, userText string) (stri
 
 // Ask retains a bounded conversation in memory for follow-up questions.
 func (s *Session) Ask(ctx context.Context, role tools.Role, userText string) (string, error) {
+	return s.ask(ctx, role, userText, nil)
+}
+
+func (s *Session) AskWithTrace(ctx context.Context, role tools.Role, userText string) (string, []ToolTrace, error) {
+	var traces []ToolTrace
+	answer, err := s.ask(ctx, role, userText, &traces)
+	return answer, traces, err
+}
+
+func (s *Session) ask(ctx context.Context, role tools.Role, userText string, traces *[]ToolTrace) (string, error) {
 	select {
 	case s.sem <- struct{}{}:
 		defer func() { <-s.sem }()
@@ -161,20 +179,56 @@ func (s *Session) Ask(ctx context.Context, role tools.Role, userText string) (st
 		response.Content = a.registry.Redact(response.Content)
 		messages = append(messages, response)
 		for _, call := range response.ToolCalls {
+			started := time.Now()
 			result, err := a.registry.Execute(ctx, role, call.Name, call.Arguments)
+			var args struct {
+				Service string `json:"service"`
+			}
+			source := ""
+			if json.Unmarshal(call.Arguments, &args) == nil {
+				source = traceSource(args.Service)
+			}
+			trace := ToolTrace{Name: a.registry.Redact(call.Name), Source: a.registry.Redact(source), Status: "failed", DurationMS: time.Since(started).Milliseconds()}
 			if err != nil {
+				if traces != nil {
+					*traces = append(*traces, trace)
+				}
 				if ctx.Err() != nil {
 					return "", ctx.Err()
 				}
 				return "", fmt.Errorf("tool %s failed: %s", call.Name, a.registry.Redact(err.Error()))
 			}
 			if len(result) > 32768 || !json.Valid(result) {
+				if traces != nil {
+					*traces = append(*traces, trace)
+				}
 				return "", fmt.Errorf("invalid tool result")
+			}
+			trace.Status = "completed"
+			var envelope struct {
+				Source string `json:"source"`
+			}
+			if json.Unmarshal(result, &envelope) == nil {
+				if source := traceSource(envelope.Source); source != "" {
+					trace.Source = a.registry.Redact(source)
+				}
+			}
+			if traces != nil {
+				*traces = append(*traces, trace)
 			}
 			messages = append(messages, Message{Role: "tool", ToolCallID: call.ID, Content: string(result)})
 		}
 	}
 	return "", fmt.Errorf("tool round limit reached")
+}
+
+func traceSource(source string) string {
+	switch source {
+	case "sonarr", "radarr", "prowlarr", "jellyfin", "sabnzbd", "qbittorrent", "sonarr+jellyfin", "radarr+jellyfin":
+		return source
+	default:
+		return ""
+	}
 }
 
 func historySize(turns [][]Message) int {

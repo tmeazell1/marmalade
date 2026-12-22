@@ -38,6 +38,8 @@ type Item struct {
 	SeriesID      string            `json:"SeriesId"`
 	SeasonNumber  *int              `json:"ParentIndexNumber"`
 	EpisodeNumber *int              `json:"IndexNumber"`
+	// EpisodeNumberEnd is set for multi-episode files, such as S01E01-E02.
+	EpisodeNumberEnd *int `json:"IndexNumberEnd"`
 }
 
 type Page struct {
@@ -123,6 +125,13 @@ func (c *Client) SeasonEpisodes(ctx context.Context, seriesID string, season, st
 	return c.episodes(ctx, seriesID, start, limit, &season)
 }
 
+// LibraryEpisodes returns one page of non-missing episodes across all seasons.
+func (c *Client) LibraryEpisodes(ctx context.Context, seriesID string, start, limit int) (Page, error) {
+	all := -1
+	return c.episodes(ctx, seriesID, start, limit, &all)
+}
+
+// episodes filters to non-missing items when season is non-nil; a negative season means all seasons.
 func (c *Client) episodes(ctx context.Context, seriesID string, start, limit int, season *int) (Page, error) {
 	var result Page
 	if len(seriesID) == 0 || len(seriesID) > 128 || strings.Trim(seriesID, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != "" {
@@ -133,7 +142,9 @@ func (c *Client) episodes(ctx context.Context, seriesID string, start, limit int
 		return result, err
 	}
 	if season != nil {
-		query.Set("season", strconv.Itoa(*season))
+		if *season >= 0 {
+			query.Set("season", strconv.Itoa(*season))
+		}
 		query.Set("isMissing", "false")
 	}
 	if err := c.api.GetJSON(ctx, "/Shows/"+seriesID+"/Episodes", query, &result); err != nil {

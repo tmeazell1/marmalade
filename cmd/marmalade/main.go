@@ -11,7 +11,9 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/tmeazell1/marmalade/internal/agent"
@@ -21,11 +23,12 @@ import (
 	"github.com/tmeazell1/marmalade/internal/check"
 	"github.com/tmeazell1/marmalade/internal/config"
 	"github.com/tmeazell1/marmalade/internal/httpclient"
+	"github.com/tmeazell1/marmalade/internal/store"
 	"github.com/tmeazell1/marmalade/internal/tools"
 )
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	os.Exit(runIO(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
@@ -34,43 +37,101 @@ func run(args []string) int {
 	return runIO(context.Background(), args, os.Stdin, os.Stdout, os.Stderr)
 }
 
-type budgetOptions struct {
-	id      int64
-	cost    string
-	confirm bool
+type options struct {
+	configPath, budgetPath, statePath string
+	port                              int
+
+	reconcileID int64
+	cost        string
+	confirm     bool
+
+	jsonOutput bool
+
+	interval, stallAfter     time.Duration
+	notify, once, testNotify bool
+	healthAddr               string
 }
 
-func runIO(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) int {
-	if len(args) == 0 || (args[0] != "check" && args[0] != "chat" && args[0] != "serve" && args[0] != "budget") {
-		report(errOut, "Usage: marmalade check|chat|serve|budget [options]")
-		return 2
-	}
-	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
+var commands = []string{"check", "audit", "chat", "serve", "watch", "budget"}
+
+func parseOptions(command string, args []string, errOut io.Writer) (options, bool) {
+	var o options
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(errOut)
-	path := flags.String("config", "", "optional YAML configuration path")
-	budgetPath := flags.String("budget-db", "", "budget database path (default: user configuration directory)")
-	port := flags.Int("port", 8787, "loopback web chat port")
-	var options budgetOptions
-	if args[0] == "budget" {
-		flags.Int64Var(&options.id, "reconcile", 0, "ID of a reservation to reconcile")
-		flags.StringVar(&options.cost, "verified-cost", "", "verified USD cost for reconciliation")
-		flags.BoolVar(&options.confirm, "confirm", false, "confirm the amount was verified")
+	flags.StringVar(&o.configPath, "config", "", "optional YAML configuration path")
+	switch command {
+	case "audit":
+		flags.BoolVar(&o.jsonOutput, "json", false, "write a JSON report")
+	case "chat", "serve":
+		flags.StringVar(&o.budgetPath, "budget-db", "", "budget database path (default: user configuration directory)")
+		flags.StringVar(&o.statePath, "state-db", "", "history database path (default: user configuration directory)")
+		if command == "serve" {
+			flags.IntVar(&o.port, "port", 8787, "loopback web chat port")
+		}
+	case "watch":
+		flags.StringVar(&o.statePath, "state-db", "", "findings database path (default: user configuration directory)")
+		flags.DurationVar(&o.interval, "interval", 0, "time between runs (default: MARMALADE_WATCH_INTERVAL or 5m)")
+		flags.DurationVar(&o.stallAfter, "stall-after", 15*time.Minute, "report downloads with no progress for this long")
+		flags.BoolVar(&o.notify, "notify", false, "send generic alerts to NTFY_TOPIC")
+		flags.BoolVar(&o.once, "once", false, "run the monitors once and exit")
+		flags.BoolVar(&o.testNotify, "test-notification", false, "send one test alert to NTFY_TOPIC and exit")
+		flags.StringVar(&o.healthAddr, "health-addr", "127.0.0.1:8788", "loopback address for /healthz (empty to disable)")
+	case "budget":
+		flags.StringVar(&o.budgetPath, "budget-db", "", "budget database path (default: user configuration directory)")
+		flags.Int64Var(&o.reconcileID, "reconcile", 0, "ID of a reservation to reconcile")
+		flags.StringVar(&o.cost, "verified-cost", "", "verified USD cost for reconciliation")
+		flags.BoolVar(&o.confirm, "confirm", false, "confirm the amount was verified")
 	}
-	if err := flags.Parse(args[1:]); err != nil {
-		return 2
+	if err := flags.Parse(args); err != nil {
+		return o, false
 	}
 	if flags.NArg() != 0 {
 		report(errOut, "Unexpected arguments")
+		return o, false
+	}
+	return o, true
+}
+
+// dataPath returns path, or name inside the user's Marmalade configuration directory.
+func dataPath(path, name string) (string, error) {
+	if path != "" {
+		return path, nil
+	}
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", fmt.Errorf("cannot locate configuration directory: %w", err)
+	}
+	return filepath.Join(dir, "marmalade", name), nil
+}
+
+func runIO(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) int {
+	if len(args) == 0 || !slices.Contains(commands, args[0]) {
+		report(errOut, "Usage: marmalade check|audit|chat|serve|watch|budget [options]")
 		return 2
 	}
-	cfg, err := config.Load(*path, os.LookupEnv)
+	command := args[0]
+	o, ok := parseOptions(command, args[1:], errOut)
+	if !ok {
+		return 2
+	}
+	cfg, err := config.Load(o.configPath, os.LookupEnv)
 	if err != nil {
 		report(errOut, "Configuration error:", err)
 		return 1
 	}
-	client := httpclient.New(slog.New(slog.NewTextHandler(errOut, nil)))
-	if args[0] != "check" {
-		return runChat(ctx, args[0], cfg, client, *budgetPath, *port, options, in, out, errOut)
+	// Scheduled and report commands only log request failures.
+	level := slog.LevelInfo
+	if command == "audit" || command == "watch" {
+		level = slog.LevelWarn
+	}
+	client := httpclient.New(slog.New(slog.NewTextHandler(errOut, &slog.HandlerOptions{Level: level})))
+	switch command {
+	case "audit":
+		return runAudit(ctx, cfg, client, o, out, errOut)
+	case "watch":
+		return runWatch(ctx, cfg, client, o, out, errOut)
+	case "chat", "serve", "budget":
+		return runChat(ctx, command, cfg, client, o, in, out, errOut)
 	}
 	exit := 0
 	for _, result := range check.Run(ctx, cfg, client) {
@@ -90,14 +151,21 @@ func runIO(ctx context.Context, args []string, in io.Reader, out, errOut io.Writ
 	return exit
 }
 
-func runChat(ctx context.Context, command string, cfg config.Config, httpClient *httpclient.Client, path string, port int, options budgetOptions, in io.Reader, out, errOut io.Writer) int {
-	if path == "" {
-		dir, err := os.UserConfigDir()
-		if err != nil {
-			report(errOut, "Cannot locate budget directory:", err)
+func runChat(ctx context.Context, command string, cfg config.Config, httpClient *httpclient.Client, o options, in io.Reader, out, errOut io.Writer) int {
+	if command == "serve" {
+		if len(cfg.WebPassword) < chat.MinPasswordLength {
+			report(errOut, fmt.Sprintf("Set MARMALADE_WEB_PASSWORD (at least %d characters) before running serve.", chat.MinPasswordLength))
 			return 1
 		}
-		path = filepath.Join(dir, "marmalade", "budget.sqlite")
+		if o.port < 1 || o.port > 65535 {
+			report(errOut, "Port must be between 1 and 65535.")
+			return 2
+		}
+	}
+	path, err := dataPath(o.budgetPath, "budget.sqlite")
+	if err != nil {
+		report(errOut, "Budget error:", err)
+		return 1
 	}
 	ledger, err := budget.Open(path, cfg.OpenAIMonthlyBudgetUSD)
 	if err != nil {
@@ -110,17 +178,17 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 		}
 	}()
 	if command == "budget" {
-		if options.id != 0 || options.cost != "" || options.confirm {
-			if options.id < 1 || options.cost == "" || !options.confirm {
+		if o.reconcileID != 0 || o.cost != "" || o.confirm {
+			if o.reconcileID < 1 || o.cost == "" || !o.confirm {
 				report(errOut, "Reconciliation requires --reconcile, --verified-cost, and --confirm.")
 				return 2
 			}
-			cost, err := strconv.ParseFloat(options.cost, 64)
+			cost, err := strconv.ParseFloat(o.cost, 64)
 			if err != nil {
 				report(errOut, "Invalid verified cost.")
 				return 2
 			}
-			if err := ledger.Reconcile(ctx, options.id, cost); err != nil {
+			if err := ledger.Reconcile(ctx, o.reconcileID, cost); err != nil {
 				report(errOut, "Reconciliation error:", err)
 				return 1
 			}
@@ -176,7 +244,26 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 		report(errOut, "Agent configuration error:", err)
 		return 1
 	}
-	session := assistant.NewSession()
+	statePath, err := dataPath(o.statePath, "state.sqlite")
+	if err != nil {
+		report(errOut, "History error:", err)
+		return 1
+	}
+	state, err := store.Open(statePath)
+	if err != nil {
+		report(errOut, "History error:", err)
+		return 1
+	}
+	defer func() {
+		if err := state.Close(); err != nil {
+			report(errOut, "Could not close history database:", err)
+		}
+	}()
+	session, err := chat.NewRecorder(ctx, assistant.NewSession(), state, registry.Redact, cfg.HistoryDays, errOut)
+	if err != nil {
+		report(errOut, "History error:", err)
+		return 1
+	}
 	if command == "chat" {
 		if err := chat.CLI(ctx, session, in, out); err != nil && ctx.Err() == nil {
 			report(errOut, "Chat error:", err)
@@ -184,17 +271,13 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 		}
 		return 0
 	}
-	if port < 1 || port > 65535 {
-		report(errOut, "Port must be between 1 and 65535.")
-		return 2
-	}
-	listener, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
+	listener, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(o.port))
 	if err != nil {
 		report(errOut, "Could not start web chat:", err)
 		return 1
 	}
 	defer func() { _ = listener.Close() }()
-	handler, err := chat.NewWeb(session, listener.Addr())
+	handler, err := chat.NewWeb(session, listener.Addr(), string(cfg.WebPassword))
 	if err != nil {
 		report(errOut, "Could not initialize web chat:", err)
 		return 1

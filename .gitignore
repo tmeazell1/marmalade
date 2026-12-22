@@ -2,6 +2,7 @@
 config.yaml
 *.db
 *.sqlite
+*.sqlite-*
 *.log
 /bin/
 /marmalade

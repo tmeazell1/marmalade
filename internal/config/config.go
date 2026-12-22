@@ -6,8 +6,10 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -34,6 +36,35 @@ type Config struct {
 	OpenAIModel                                              string
 	OpenAIMonthlyBudgetUSD                                   float64
 	NtfyTopic                                                string
+	WebPassword                                              Secret
+	WatchInterval                                            time.Duration
+	HistoryDays                                              int
+}
+
+// Redactor returns a function that removes configured secrets and service URLs from text.
+func (c Config) Redactor() func(string) string {
+	var secrets []string
+	add := func(value string) {
+		if value != "" {
+			secrets = append(secrets, value)
+		}
+	}
+	for _, s := range []Service{c.Sonarr, c.Radarr, c.Prowlarr, c.Jellyfin, c.SABnzbd, c.QBittorrent} {
+		add(s.URL)
+		add(string(s.APIKey))
+		add(s.Username)
+		add(string(s.Password))
+	}
+	add(string(c.OpenAIKey))
+	add(c.NtfyTopic)
+	add(string(c.WebPassword))
+	sort.Slice(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
+	return func(text string) string {
+		for _, secret := range secrets {
+			text = strings.ReplaceAll(text, secret, "[REDACTED]")
+		}
+		return text
+	}
 }
 
 var names = map[string]bool{
@@ -43,6 +74,7 @@ var names = map[string]bool{
 	"PROWLARR_API_KEY": true, "JELLYFIN_API_KEY": true, "SABNZBD_API_KEY": true,
 	"QBITORRENT_USER": true, "QBITORRENT_PASSWORD": true,
 	"NTFY_TOPIC": true, "OPENAI_MONTHLY_BUDGET_USD": true,
+	"MARMALADE_WEB_PASSWORD": true, "MARMALADE_WATCH_INTERVAL": true, "MARMALADE_HISTORY_DAYS": true,
 }
 
 // Load reads an optional YAML mapping and overlays process environment variables.
@@ -78,6 +110,22 @@ func Load(path string, lookup func(string) (string, bool)) (Config, error) {
 			return Config{}, fmt.Errorf("OPENAI_MONTHLY_BUDGET_USD must be a positive finite number")
 		}
 	}
+	interval := 5 * time.Minute
+	if value := values["MARMALADE_WATCH_INTERVAL"]; value != "" {
+		var err error
+		interval, err = time.ParseDuration(value)
+		if err != nil || interval < time.Minute || interval > 24*time.Hour {
+			return Config{}, fmt.Errorf("MARMALADE_WATCH_INTERVAL must be a duration from 1m to 24h")
+		}
+	}
+	historyDays := 30
+	if value := values["MARMALADE_HISTORY_DAYS"]; value != "" {
+		var err error
+		historyDays, err = strconv.Atoi(value)
+		if err != nil || historyDays < 0 || historyDays > 3650 {
+			return Config{}, fmt.Errorf("MARMALADE_HISTORY_DAYS must be a whole number from 0 to 3650")
+		}
+	}
 	return Config{
 		Sonarr:      Service{URL: values["SONARR_URL"], APIKey: Secret(values["SONARR_API_KEY"])},
 		Radarr:      Service{URL: values["RADARR_URL"], APIKey: Secret(values["RADARR_API_KEY"])},
@@ -86,8 +134,11 @@ func Load(path string, lookup func(string) (string, bool)) (Config, error) {
 		SABnzbd:     Service{URL: values["SABNZBD_URL"], APIKey: Secret(values["SABNZBD_API_KEY"])},
 		QBittorrent: Service{URL: values["QBITORRENT_URL"], Username: values["QBITORRENT_USER"], Password: Secret(values["QBITORRENT_PASSWORD"])},
 		OpenAIKey:   Secret(values["OPENAI_API_KEY"]), OpenAIMonthlyBudgetUSD: budget,
-		OpenAIModel: values["OPENAI_MODEL"],
-		NtfyTopic:   values["NTFY_TOPIC"],
+		OpenAIModel:   values["OPENAI_MODEL"],
+		NtfyTopic:     values["NTFY_TOPIC"],
+		WebPassword:   Secret(values["MARMALADE_WEB_PASSWORD"]),
+		WatchInterval: interval,
+		HistoryDays:   historyDays,
 	}, nil
 }
 

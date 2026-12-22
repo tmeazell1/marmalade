@@ -7,11 +7,12 @@ import (
 	"io"
 	"strings"
 
+	"github.com/tmeazell1/marmalade/internal/agent"
 	"github.com/tmeazell1/marmalade/internal/tools"
 )
 
 type Session interface {
-	Ask(context.Context, tools.Role, string) (string, error)
+	AskWithTrace(context.Context, tools.Role, string) (string, []agent.ToolTrace, error)
 	Reset(context.Context) error
 }
 
@@ -43,7 +44,16 @@ func CLI(ctx context.Context, session Session, in io.Reader, out io.Writer) erro
 			}
 			continue
 		}
-		answer, err := session.Ask(ctx, tools.Admin, text)
+		answer, traces, err := session.AskWithTrace(ctx, tools.Admin, text)
+		for _, trace := range traces {
+			source := ""
+			if trace.Source != "" {
+				source = " (" + trace.Source + ")"
+			}
+			if _, writeErr := fmt.Fprintf(out, "  Tool: %s%s %s in %d ms\n", trace.Name, source, trace.Status, trace.DurationMS); writeErr != nil {
+				return writeErr
+			}
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()

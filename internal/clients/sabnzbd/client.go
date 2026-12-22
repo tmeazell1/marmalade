@@ -29,6 +29,7 @@ type Slot struct {
 	Percentage  string `json:"percentage"`
 	Size        string `json:"size"`
 	SizeLeft    string `json:"sizeleft"`
+	MBLeft      string `json:"mbleft"`
 	TimeLeft    string `json:"timeleft"`
 	FailMessage string `json:"fail_message"`
 }

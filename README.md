@@ -1,31 +1,109 @@
 # Marmalade
 
 An agentic helper to manage and organize a personal media hosting server.
-The initial `check` command is read-only and reports service connectivity and versions.
+Phase 1 is strictly read-only against the media services: it checks,
+audits, monitors, and answers questions, but never changes them.
 
-## Run the checks
-
-Install Go, set the process environment variables listed in `.env.example`, then run:
-
-```powershell
-go run ./cmd/marmalade check
+```text
+ you ──► CLI or web chat (password, loopback only)
+              │
+              ▼
+        agent loop ──► OpenAI (budget-capped)
+              │ admin-only, validated tool calls
+              ▼
+        read-only tools ──► Sonarr · Radarr · Jellyfin · Prowlarr · SABnzbd · qBittorrent
+              ▲
+ audit ──► monitors + reconciler (deterministic, no LLM)
+ watch ──► monitors ──► SQLite findings ──► console / ntfy
 ```
 
-Alternatively, pass `--config path\to\config.yaml` after `check` to load a YAML
-mapping whose keys match `.env.example`. Environment variables take precedence,
-including empty values. Keep any configuration containing secrets private and
-outside version control. The app does not load an environment file itself.
+## Quick start
 
-Each service requires its URL and credentials. OpenAI and ntfy settings are
-optional for `check`; they will be used in later phases. The command exits
-nonzero if any service fails and never prints credentials or request URLs.
+Install Go, then copy `.env.example` to `.env`, fill it in, and in your own
+PowerShell terminal run:
+
+```powershell
+. .\load-env.ps1
+go run .\cmd\marmalade check    # verify each service
+go run .\cmd\marmalade audit    # one-shot health and library report
+go run .\cmd\marmalade watch    # monitor every 5 minutes
+go run .\cmd\marmalade chat     # terminal chat
+go run .\cmd\marmalade serve    # web chat at http://127.0.0.1:8787
+```
+
+Alternatively, pass `--config path\to\config.yaml` after a command to load a
+YAML mapping whose keys match `.env.example`. Environment variables take
+precedence, including empty values. Keep any configuration containing secrets
+private and outside version control. The app does not load an environment file
+itself.
+
+Each service requires its URL and credentials. `check`, `audit`, and `watch`
+do not use OpenAI. Credentials and service URLs are not printed.
+
+## Audit
+
+`audit` runs the monitors once and compares Sonarr and Radarr with Jellyfin by
+TVDB and TMDB ID, never by title. It reports:
+
+- unreachable services, failed downloads, import problems, arr health
+  warnings, disabled Prowlarr indexers, and disks under 10% free (critical
+  under 5%);
+- items with files that Jellyfin is missing, Jellyfin entries unknown to
+  Sonarr or Radarr, entries without an external ID, per-season episode count
+  differences, title drift (a shifted season is one finding), and folder
+  mismatches. A different library root is summarized once.
+
+"Library integrity" is matched items divided by all items with files plus
+unmatched Jellyfin entries. Checks that fail are listed under "Incomplete
+checks", and the command exits nonzero; no findings from an incomplete check
+does not mean healthy. Use `--json` for machine-readable output. Example with
+invented data:
+
+```text
+SEVERITY  SOURCE   FINDING                                          DETAIL
+warning   sabnzbd  Failed download: Example.Show.S01E04             Repair failed, not enough repair blocks
+warning   sonarr   Season 2 of Harbor Lights appears shifted by +1  2 of 3 differing Jellyfin titles match the Sonarr episode +1 positions away.
+warning   radarr   Movie missing from Jellyfin: The Paper Kite      Radarr has a file (TMDB 2002), but Jellyfin has no matching movie.
+
+Library integrity: 50.0% (1 of 2 items matched)
+Stalled downloads are only detected by watch, which compares progress over time.
+```
+
+## Watch and alerts
+
+`watch` runs the monitors immediately and then every five minutes
+(`--interval` or `MARMALADE_WATCH_INTERVAL`). It also reports downloads with no
+progress for 15 minutes (`--stall-after`). `importPending` alone is reported
+only after it persists that long. Each problem alerts once, repeats every 24
+hours while it lasts, and sends a resolved notice when a completed check no
+longer sees it. A failed check never resolves anything.
+
+Findings are printed locally with details. To also push to your phone, choose a
+long random ntfy topic, subscribe to it in the ntfy app, and set `NTFY_TOPIC`
+to the topic name (or a self-hosted HTTPS topic URL). Then:
+
+```powershell
+go run .\cmd\marmalade watch --test-notification
+go run .\cmd\marmalade watch --notify
+```
+
+ntfy messages contain only counts, severity, service, and problem type (for
+example `new: warning failed download (sabnzbd) x2`), never titles, paths, or
+details. The first run may report many existing problems, such as old failed
+SABnzbd history entries; clear them in the app to resolve them. Failed
+deliveries are retried on the next run.
+
+`http://127.0.0.1:8788/healthz` returns 200 while runs are completing
+(`--health-addr ""` disables it). `--once` runs a single cycle, which suits an
+external scheduler; stall detection needs runs less than three intervals apart.
+State is stored in `%APPDATA%\marmalade\state.sqlite` (`--state-db`). Run only
+one `watch` process per state database.
 
 ## Read-only integration clients
 
-Typed Go clients cover the Phase 1b Sonarr, Radarr, Prowlarr, Jellyfin,
-SABnzbd, and qBittorrent endpoints in `internal/clients`. They are building
-blocks for later agent tools and do not add new CLI commands yet. The clients
-perform no media-service writes; qBittorrent uses a login POST for its session.
+Typed Go clients cover the Sonarr, Radarr, Prowlarr, Jellyfin, SABnzbd, and
+qBittorrent endpoints in `internal/clients`. The clients perform no
+media-service writes; qBittorrent uses a login POST for its session.
 
 Paginated methods return one page, including the service's reported total.
 Sonarr and Radarr use one-based page numbers; Jellyfin and SABnzbd use
@@ -64,12 +142,32 @@ go run .\cmd\marmalade chat
 go run .\cmd\marmalade serve
 ```
 
-In the terminal chat, `/clear` clears the in-memory conversation and `/quit`
-exits. Web chat listens only at `http://127.0.0.1:8787`; use Ctrl+C to stop it.
-It is a local admin interface without user authentication: do not expose or
-forward it to other machines. Anyone with local access to the interface can
-use its read-only tools. Conversations are kept only in memory and cleared
-when the process exits.
+In the terminal chat, `/clear` starts a new conversation and `/quit` exits.
+Web chat listens only at `http://127.0.0.1:8787`; use Ctrl+C to stop it.
+`serve` requires `MARMALADE_WEB_PASSWORD` (at least 12 characters). Sessions
+last 12 hours, end when the server restarts, and five wrong passwords lock
+sign-in for a minute. The connection is plain HTTP on loopback: do not expose
+or forward it to other machines; remote or family access needs TLS and
+per-user accounts first. Chat displays each executed tool's name, source,
+status, and duration, including failures; arguments and raw results are not
+displayed. A completed tool call may still report that an individual service
+was unavailable.
+
+The model keeps only the current conversation in memory. Questions, answers,
+and tool summaries are also saved to the state database for 30 days
+(`MARMALADE_HISTORY_DAYS`; `0` disables saving and deletes saved history).
+Configured secrets are redacted before saving, but titles and paths are kept.
+
+Sample with invented data:
+
+```text
+You: Did the second season of Harbor Lights import correctly?
+  Tool: search_titles (sonarr+jellyfin) completed in 210 ms
+  Tool: get_season_episodes (sonarr) completed in 95 ms
+  Tool: get_season_episodes (jellyfin) completed in 120 ms
+Marmalade: Sonarr reports files for episodes 1-3 of season 2, and Jellyfin
+lists the same three episodes. I checked library records, not playback.
+```
 
 Each model call reserves a conservative maximum cost in a local SQLite ledger;
 settled usage is charged conservatively rather than as an exact invoice. The
@@ -129,19 +227,23 @@ not playable media. The stack does not connect to your existing services.
 On first startup, finish Sonarr setup at `http://127.0.0.1:18989` and Jellyfin
 setup at `http://127.0.0.1:18096`, using new credentials solely for this test
 stack. In Jellyfin, add a TV library at `/media` and disable online metadata
-providers. Obtain API keys from each test service's settings, then set these
+providers. Wait for the library scan to find `Fixture Series` and its season 5
+episode. Obtain API keys from each test service's settings, then set these
 variables **in your own terminal** without sharing their values:
 
 ```powershell
 $env:MARMALADE_DEVSTACK = "1"
 $env:MARMALADE_DEVSTACK_SONARR_KEY = "<test Sonarr API key>"
 $env:MARMALADE_DEVSTACK_JELLYFIN_KEY = "<test Jellyfin API key>"
-go test ./internal/integration -run TestLocalContainerStack -count=1 -v
+go test ./internal/integration -run 'TestLocalContainer(Stack|Library)' -count=1 -v
 ```
 
-The opt-in test checks authenticated status endpoints on those fixed loopback
-ports; it does not yet verify media scanning or exercise writes. To unset the
-test variables and stop the containers while retaining their configuration:
+The opt-in tests check authenticated status endpoints, search Sonarr and
+Jellyfin, and verify the scanned Jellyfin fixture's season 5 episode. Sonarr
+does not yet have a seeded fixture series, so a positive Sonarr episode lookup
+is not covered by this stack. The tests do not write to either service. If the
+fixture is not found, check the Jellyfin library path and scan status. To unset
+the test variables and stop the containers while retaining their configuration:
 
 ```powershell
 Remove-Item Env:\MARMALADE_DEVSTACK, Env:\MARMALADE_DEVSTACK_SONARR_KEY, Env:\MARMALADE_DEVSTACK_JELLYFIN_KEY

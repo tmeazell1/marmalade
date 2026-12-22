@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/tmeazell1/marmalade/internal/clients/jellyfin"
@@ -47,7 +46,7 @@ type Registry struct {
 	jellyfin    *jellyfin.Client
 	sabnzbd     *sabnzbd.Client
 	qbittorrent *qbittorrent.Client
-	secrets     []string
+	redact      func(string) string
 	entries     map[string]entry
 }
 
@@ -73,32 +72,13 @@ func New(cfg config.Config, http *httpclient.Client) (*Registry, error) {
 	if r.qbittorrent, err = qbittorrent.New(cfg.QBittorrent, http); err != nil {
 		return nil, fmt.Errorf("qBittorrent configuration: %w", err)
 	}
-	for _, s := range []config.Service{cfg.Sonarr, cfg.Radarr, cfg.Prowlarr, cfg.Jellyfin, cfg.SABnzbd, cfg.QBittorrent} {
-		r.addSecret(s.URL)
-		r.addSecret(string(s.APIKey))
-		r.addSecret(s.Username)
-		r.addSecret(string(s.Password))
-	}
-	r.addSecret(string(cfg.OpenAIKey))
-	r.addSecret(cfg.NtfyTopic)
-	sort.Slice(r.secrets, func(i, j int) bool { return len(r.secrets[i]) > len(r.secrets[j]) })
+	r.redact = cfg.Redactor()
 	r.register()
 	return r, nil
 }
 
-func (r *Registry) addSecret(value string) {
-	if value != "" {
-		r.secrets = append(r.secrets, value)
-	}
-}
-
 // Redact removes configured secret values before sending text to the model.
-func (r *Registry) Redact(text string) string {
-	for _, secret := range r.secrets {
-		text = strings.ReplaceAll(text, secret, "[REDACTED]")
-	}
-	return text
-}
+func (r *Registry) Redact(text string) string { return r.redact(text) }
 
 func (r *Registry) Definitions(role Role) []Definition {
 	if role != Admin {

@@ -205,12 +205,12 @@ Exit criteria: all six return JSON / `200`. Record which ones need a tunnel. **T
 
 `deploy/docker-compose.dev.yml` runs real Sonarr, Radarr, Prowlarr, Jellyfin, SABnzbd, qBittorrent (LinuxServer.io images) with **fake/royalty-free test media**. Benefits: develop agent tools and future write-operations safely, run integration tests in CI, let hiring managers run a demo without your server, and later inject faults (stop a container, corrupt a filename). Build it in Phase 1; it is a strong DevOps signal. Agent tests use a fake model adapter by default; live API evaluations must be explicitly opted into and budgeted.
 
-**Progress:** An isolated, opt-in Sonarr/Jellyfin Compose stack and an
-authenticated API smoke test are available; setup instructions are in the
-README. Both containers have started and served local HTTP requests; the
-authenticated smoke test and media scanning still need validation after
-test-service setup. The fixture is a fictional, non-playable `.strm` entry. The other four services,
-automated provisioning, and CI integration remain future work. Scripted-model
+**Progress:** An isolated, opt-in Sonarr/Jellyfin Compose stack and
+authenticated integration tests are available; setup instructions are in the
+README. A disposable stack verified both services, title searches, and the
+Jellyfin scan and season lookup for a fictional, non-playable `.strm` fixture.
+A positive Sonarr episode lookup, the other four services, automated
+provisioning, and CI integration remain future work. Scripted-model
 scenarios cover ambiguity, pagination, missing IDs, service failure, and a
 blocked unauthorized action; they do not measure real model behavior.
 
@@ -248,8 +248,9 @@ Phase 1 is **strictly read-only against the media services**—no write calls to
 
 The read-only methods are implemented and tested with `httptest` and hand-written
 synthetic responses. Pagination is explicit: callers must fetch subsequent
-pages. Validation against sanitized fixtures from the mock stack remains part of
-the later mock-stack integration work; no real library data is used in tests.
+pages. The isolated mock stack also validates Jellyfin title and season lookup
+against a fictional fixture; broader real-service fixture coverage remains.
+No real library data is used in tests.
 
 ### 1c. Agent tools and bounded orchestration
 
@@ -310,20 +311,21 @@ Output: a table + JSON report; "library integrity %" = matched items / total ite
 
 ### 1f. Chat interface, notifications + state
 - [x] `marmalade chat` CLI for development and direct admin use.
-- [ ] Minimal mobile-friendly web chat (`marmalade serve`) as the intended primary interface. A loopback-only, unauthenticated admin prototype exists; before any remote access, require authentication and TLS (directly or through a trusted private network/reverse proxy). Keep the OpenAI key and service keys on the server.
-- [ ] Persist conversations and tool-call summaries in SQLite with a retention setting. Avoid storing secrets or unnecessary raw logs.
-- [ ] `notify`: stdout, **ntfy** (single HTTP POST — easy), optional Discord webhook (no bot needed, just a URL).
-- [ ] `store`: SQLite tables `findings`, `runs`. Enables dedupe, history, and trend queries.
-- [ ] `watch` daemon: interval from config, graceful shutdown on SIGINT/SIGTERM, `/healthz` endpoint.
+- [x] Display concise tool-call summaries in local CLI and web chat, including failed calls; omit arguments and raw results.
+- [x] Minimal mobile-friendly web chat (`marmalade serve`) as the intended primary interface, with an admin password. It is loopback-only; before any remote access (including from a phone), require TLS (directly or through a trusted private network/reverse proxy). Keep the OpenAI key and service keys on the server.
+- [x] Persist conversations and tool-call summaries in SQLite with a retention setting. Avoid storing secrets or unnecessary raw logs.
+- [x] `notify`: stdout, **ntfy** (single HTTP POST — easy). The optional Discord webhook is not implemented.
+- [x] `store`: SQLite tables `findings`, `runs`. Enables dedupe, history, and trend queries.
+- [x] `watch` daemon: interval from config, graceful shutdown on SIGINT/SIGTERM, `/healthz` endpoint.
 
 ### 1g. Phase 1 definition of done
-- [ ] `marmalade check` / `audit` / `chat` / `serve` / `watch` work; agent answers an operational question by calling appropriate read-only tools.
-- [ ] Tests verify the agent uses tool output rather than inventing service state, rejects unknown/invalid tools, respects call limits, and handles provider failures.
-- [ ] Unit tests for clients, monitors, and reconciler (incl. a SpongeBob-style offset fixture).
+- [ ] `marmalade check` / `audit` / `chat` / `serve` / `watch` work; agent answers an operational question by calling appropriate read-only tools. (`audit` and `watch` are tested against synthetic services; verify on the real server.)
+- [x] Tests verify the agent uses tool output rather than inventing service state, rejects unknown/invalid tools, respects call limits, and handles provider failures.
+- [x] Unit tests for clients, monitors, and reconciler (incl. a SpongeBob-style offset fixture).
 - [ ] CI: vet + lint + tests + gitleaks, green.
-- [ ] `docker-compose.dev.yml` stack up with at least Sonarr + Jellyfin; one integration test passes.
-- [ ] README has architecture diagram + quick start + sample chat and audit output using fake data.
-- [ ] ADR for: language choice, LLM/tool boundary, read-only-first policy, ID-based matching.
+- [x] `docker-compose.dev.yml` stack up with at least Sonarr + Jellyfin; one integration test passes.
+- [x] README has architecture diagram + quick start + sample chat and audit output using fake data.
+- [x] ADR for: language choice, LLM/tool boundary, read-only-first policy, ID-based matching.
 - [ ] You received a real ntfy alert on your phone from a real (or injected) fault.
 
 ## 6. Chatbot and family interface
