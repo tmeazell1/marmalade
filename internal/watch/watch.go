@@ -16,18 +16,25 @@ import (
 	"github.com/tmeazell1/marmalade/internal/notify"
 	"github.com/tmeazell1/marmalade/internal/obs"
 	"github.com/tmeazell1/marmalade/internal/store"
+	"github.com/tmeazell1/marmalade/internal/tracing"
 )
 
 const remindAfter = 24 * time.Hour
 
 type Runner struct {
 	// Check runs the monitors with the given run start time.
-	Check     func(context.Context, time.Time) monitors.Result
-	Store     *store.Store
-	Notifiers []notify.Notifier
-	Redact    func(string) string
-	Log       io.Writer
-	Interval  time.Duration
+	Check          func(context.Context, time.Time) monitors.Result
+	Store          *store.Store
+	Notifiers      []notify.Notifier
+	Redact         func(string) string
+	Log            io.Writer
+	Interval       time.Duration
+	TelemetryError func() error
+	Metrics        interface {
+		ObserveRun(outcome string, duration time.Duration, finished time.Time)
+		ObserveNotification(destination string, succeeded bool)
+		SetFindings(counts []store.FindingCount, observedAt time.Time)
+	}
 
 	mu           sync.Mutex
 	lastRun      time.Time
@@ -35,17 +42,48 @@ type Runner struct {
 	lastStatus   obs.Status
 	lastRunID    string
 	notifyFailed bool
+	runFailed    bool
 }
 
 // RunOnce checks every monitor, saves state, and notifies about changes.
-func (r *Runner) RunOnce(ctx context.Context) error {
-	ctx, runID := obs.Ensure(ctx, obs.Run)
+func (r *Runner) RunOnce(ctx context.Context) (runErr error) {
 	started := time.Now()
+	outcome := string(obs.Failed)
+	ctx, span := tracing.Start(ctx, tracing.Run)
+	defer func() {
+		tracing.Finish(span, outcome)
+		if err := tracing.Error(ctx); err != nil {
+			runErr, outcome = err, string(obs.Failed)
+		}
+		if r.Metrics != nil {
+			finished := time.Now()
+			r.Metrics.ObserveRun(outcome, finished.Sub(started), finished)
+		}
+		r.mu.Lock()
+		r.runFailed = runErr != nil
+		if runErr == nil {
+			r.notifyFailed = false
+		}
+		r.mu.Unlock()
+	}()
+	if err := tracing.Error(ctx); err != nil {
+		return err
+	}
+	ctx, runID, err := obs.Ensure(ctx, obs.Run)
+	if err != nil {
+		return err
+	}
 	runCtx, cancel := context.WithTimeout(ctx, r.Interval)
 	defer cancel()
 	result := r.Check(runCtx, started)
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if err := tracing.Error(ctx); err != nil {
+		return err
+	}
+	if runCtx.Err() != nil {
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			outcome = string(obs.Timeout)
+		}
+		return runCtx.Err()
 	}
 	finding.Redact(result.Findings, r.Redact)
 	for i := range result.Errors {
@@ -58,6 +96,13 @@ func (r *Runner) RunOnce(ctx context.Context) error {
 	if err := r.Store.Apply(ctx, result.Findings, result.Completed, started); err != nil {
 		return err
 	}
+	if r.Metrics != nil {
+		counts, err := r.Store.ActiveCounts(ctx)
+		if err != nil {
+			return err
+		}
+		r.Metrics.SetFindings(counts, time.Now())
+	}
 	if err := r.Store.RecordRun(ctx, runID, started, time.Now(), len(result.Findings), status, result.Errors); err != nil {
 		return err
 	}
@@ -66,23 +111,47 @@ func (r *Runner) RunOnce(ctx context.Context) error {
 	r.mu.Unlock()
 
 	events, err := r.Store.Pending(ctx, started, remindAfter)
-	if err != nil || len(events) == 0 {
+	if err != nil {
 		return err
 	}
-	var failures []error
-	for _, n := range r.Notifiers {
-		if err := n.Notify(ctx, events); err != nil {
-			failures = append(failures, err)
+	if len(events) > 0 {
+		var failures []error
+		for _, n := range r.Notifiers {
+			err := n.Notify(ctx, events)
+			if r.Metrics != nil {
+				destination := "other"
+				switch n.(type) {
+				case notify.Console:
+					destination = "console"
+				case *notify.Ntfy:
+					destination = "ntfy"
+				}
+				r.Metrics.ObserveNotification(destination, err == nil)
+			}
+			if err != nil {
+				failures = append(failures, err)
+			}
+		}
+		if len(failures) > 0 {
+			r.mu.Lock()
+			r.notifyFailed = true
+			r.mu.Unlock()
+			// Leave events pending so they are retried on the next run.
+			return errors.Join(failures...)
+		}
+		if err := r.Store.MarkNotified(ctx, events, started); err != nil {
+			return err
 		}
 	}
 	r.mu.Lock()
-	r.notifyFailed = len(failures) > 0
+	r.notifyFailed = false
 	r.mu.Unlock()
-	if len(failures) > 0 {
-		// Leave events pending so they are retried on the next run.
-		return errors.Join(failures...)
+	if status != obs.Complete {
+		outcome = string(status)
+		return fmt.Errorf("monitor checks incomplete (%s)", status)
 	}
-	return r.Store.MarkNotified(ctx, events, started)
+	outcome = string(obs.Complete)
+	return nil
 }
 
 // Loop runs immediately, then every Interval until the context is cancelled.
@@ -104,16 +173,15 @@ func (r *Runner) Loop(ctx context.Context) error {
 }
 
 // Health reports whether the monitor itself is working. It returns 200 only when
-// a run finished recently, at least one check completed, and alert delivery is
-// not failing. A service outage found by the monitor is a finding, not a health
-// failure. It never includes finding details.
+// the most recent run completed all checks and persistence and alert delivery
+// succeeded. It never includes finding details.
 func (r *Runner) Health(w http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodGet || req.URL.Path != "/healthz" {
 		http.NotFound(w, req)
 		return
 	}
 	r.mu.Lock()
-	last, checkErrors, lastStatus, runID, notifyFailed := r.lastRun, r.lastErrors, r.lastStatus, r.lastRunID, r.notifyFailed
+	last, checkErrors, lastStatus, runID, notifyFailed, runFailed := r.lastRun, r.lastErrors, r.lastStatus, r.lastRunID, r.notifyFailed, r.runFailed
 	r.mu.Unlock()
 	status, code := "ok", http.StatusOK
 	problems := []string{}
@@ -123,11 +191,17 @@ func (r *Runner) Health(w http.ResponseWriter, req *http.Request) {
 	case time.Since(last) > 2*r.Interval:
 		status, code = "stale", http.StatusServiceUnavailable
 	default:
-		if lastStatus != obs.Complete && lastStatus != obs.Partial {
-			problems = append(problems, "no_checks_completed")
+		if lastStatus != obs.Complete {
+			problems = append(problems, "incomplete_checks")
 		}
 		if notifyFailed {
 			problems = append(problems, "notification_failing")
+		}
+		if runFailed && !notifyFailed {
+			problems = append(problems, "run_failed")
+		}
+		if r.TelemetryError != nil && r.TelemetryError() != nil {
+			problems = append(problems, "telemetry_failing")
 		}
 		if len(problems) > 0 {
 			status, code = "degraded", http.StatusServiceUnavailable

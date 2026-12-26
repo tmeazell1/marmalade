@@ -2,10 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+type failingTraceWriter struct{}
+
+func (failingTraceWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
 
 func TestChatStartsWithoutLiveRequests(t *testing.T) {
 	for _, name := range []string{"SONARR_URL", "RADARR_URL", "PROWLARR_URL", "JELLYFIN_URL", "SABNZBD_URL", "QBITORRENT_URL"} {
@@ -25,6 +30,16 @@ func TestChatStartsWithoutLiveRequests(t *testing.T) {
 	code := runIO(context.Background(), []string{"chat", "--budget-db", path, "--state-db", state}, strings.NewReader("/quit\n"), &out, &errOut)
 	if code != 0 || !strings.Contains(out.String(), "Read-only chat") {
 		t.Fatalf("chat failed: code=%d error=%s", code, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	code = runIO(context.Background(), []string{"budget", "--trace", "--budget-db", path}, strings.NewReader(""), &out, &errOut)
+	if code != 0 || !strings.Contains(errOut.String(), `"name":"command"`) {
+		t.Fatalf("opt-in command trace missing: code=%d error=%s", code, errOut.String())
+	}
+	code = runIO(context.Background(), []string{"budget", "--trace", "--budget-db", path}, strings.NewReader(""), &out, failingTraceWriter{})
+	if code == 0 {
+		t.Fatal("trace output failure reported success")
 	}
 	out.Reset()
 	errOut.Reset()

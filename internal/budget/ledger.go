@@ -12,6 +12,7 @@ import (
 
 	"github.com/tmeazell1/marmalade/internal/agent/openai"
 	"github.com/tmeazell1/marmalade/internal/dbmigrate"
+	"github.com/tmeazell1/marmalade/internal/obs"
 	_ "modernc.org/sqlite"
 )
 
@@ -35,6 +36,9 @@ type Ledger struct {
 	db       *sql.DB
 	maxNanos int64
 	now      func() time.Time
+	Metrics  interface {
+		ObserveCharge(outcome string, usd float64)
+	}
 }
 
 // How a reservation was settled. Provider-reported usage has token counts;
@@ -68,6 +72,10 @@ var migrations = []dbmigrate.Step{
 		// Earlier rows cannot distinguish an over-limit settlement; token counts show their source.
 		`UPDATE reservations SET outcome = 'provider_usage' WHERE state = 'settled' AND input_tokens IS NOT NULL`,
 		`UPDATE reservations SET outcome = 'operator_verified' WHERE state = 'settled' AND input_tokens IS NULL`,
+	},
+	{
+		`ALTER TABLE reservations ADD COLUMN request_id TEXT NOT NULL DEFAULT ''`,
+		`CREATE UNIQUE INDEX reservations_request_id ON reservations(request_id) WHERE request_id <> ''`,
 	},
 }
 
@@ -103,13 +111,20 @@ func (l *Ledger) Reserve(ctx context.Context, model string, requestBytes, maxOut
 	if requestBytes < 1 || requestBytes > 256*1024 || maxOutputTokens < 1 || maxOutputTokens > 4096 {
 		return nil, fmt.Errorf("invalid request limits")
 	}
+	ctx, requestID, err := obs.Ensure(ctx, obs.Model)
+	if err != nil {
+		return nil, err
+	}
+	if !obs.ValidID(requestID) {
+		return nil, fmt.Errorf("invalid model request correlation ID")
+	}
 	amount := maxInputTokens*inputNanoPerToken + int64(maxOutputTokens)*outputNanoPerToken
 	now := l.now().UTC()
 	month := now.Format("2006-01")
-	res, err := l.db.ExecContext(ctx, `INSERT INTO reservations(month, model, amount_nano, output_limit, state, created_at)
-		SELECT ?, ?, ?, ?, 'reserved', ?
+	res, err := l.db.ExecContext(ctx, `INSERT INTO reservations(month, model, amount_nano, output_limit, state, created_at, request_id)
+		SELECT ?, ?, ?, ?, 'reserved', ?, ?
 		WHERE COALESCE((SELECT SUM(amount_nano) FROM reservations WHERE month = ? OR state = 'reserved'), 0) <= ? - ?`,
-		month, model, amount, maxOutputTokens, now.Format(time.RFC3339Nano), month, l.maxNanos, amount)
+		month, model, amount, maxOutputTokens, now.Format(time.RFC3339Nano), requestID, month, l.maxNanos, amount)
 	if err != nil {
 		return nil, fmt.Errorf("budget reservation failed: %w", err)
 	}
@@ -163,6 +178,9 @@ func (r *reservation) Settle(ctx context.Context, usage openai.Usage) error {
 	if err != nil || updated != 1 {
 		return fmt.Errorf("budget reservation already settled or unavailable")
 	}
+	if r.ledger.Metrics != nil {
+		r.ledger.Metrics.ObserveCharge(outcome, float64(amount)/1e9)
+	}
 	if exceeded {
 		return fmt.Errorf("reported usage exceeded reserved limits")
 	}
@@ -181,10 +199,11 @@ type Pending struct {
 	ID        int64
 	CreatedAt string
 	AmountUSD float64
+	RequestID string
 }
 
 func (l *Ledger) Pending(ctx context.Context) ([]Pending, error) {
-	rows, err := l.db.QueryContext(ctx, `SELECT id, created_at, amount_nano FROM reservations WHERE state='reserved' ORDER BY id LIMIT 100`)
+	rows, err := l.db.QueryContext(ctx, `SELECT id, created_at, amount_nano, request_id FROM reservations WHERE state='reserved' ORDER BY id LIMIT 100`)
 	if err != nil {
 		return nil, fmt.Errorf("could not list reservations: %w", err)
 	}
@@ -193,7 +212,7 @@ func (l *Ledger) Pending(ctx context.Context) ([]Pending, error) {
 	for rows.Next() {
 		var item Pending
 		var nanos int64
-		if err := rows.Scan(&item.ID, &item.CreatedAt, &nanos); err != nil {
+		if err := rows.Scan(&item.ID, &item.CreatedAt, &nanos, &item.RequestID); err != nil {
 			return nil, fmt.Errorf("could not read reservation: %w", err)
 		}
 		item.AmountUSD = float64(nanos) / 1e9

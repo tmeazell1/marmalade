@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	_ "modernc.org/sqlite"
@@ -19,6 +20,47 @@ func open(t *testing.T) *sql.DB {
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = db.Close() })
 	return db
+}
+
+func TestConcurrentUpgradesSerializeVersionChecks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shared.sqlite")
+	const workers = 8
+	dbs := make([]*sql.DB, workers)
+	for i := range dbs {
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.SetMaxOpenConns(1)
+		if _, err := db.Exec(`PRAGMA busy_timeout=10000`); err != nil {
+			t.Fatal(err)
+		}
+		dbs[i] = db
+		t.Cleanup(func() { _ = db.Close() })
+	}
+	steps := []Step{{`CREATE TABLE t (a INTEGER)`}, {`ALTER TABLE t ADD COLUMN b TEXT`}}
+	start := make(chan struct{})
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for _, db := range dbs {
+		wg.Add(1)
+		go func(db *sql.DB) {
+			defer wg.Done()
+			<-start
+			errs <- Apply(context.Background(), db, steps)
+		}(db)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Errorf("concurrent upgrade failed: %v", err)
+		}
+	}
+	if got := version(t, dbs[0]); got != len(steps) {
+		t.Fatalf("version = %d, want %d", got, len(steps))
+	}
 }
 
 func version(t *testing.T, db *sql.DB) (v int) {

@@ -3,15 +3,47 @@ package eval
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/tmeazell1/marmalade/internal/agent"
+	"github.com/tmeazell1/marmalade/internal/agent/openai"
 	"github.com/tmeazell1/marmalade/internal/config"
 	"github.com/tmeazell1/marmalade/internal/httpclient"
 	"github.com/tmeazell1/marmalade/internal/tools"
 )
+
+type countingTestBudget struct{ settleErr error }
+
+func (b *countingTestBudget) Reserve(context.Context, string, int, int) (openai.Reservation, error) {
+	return b, nil
+}
+func (b *countingTestBudget) Settle(context.Context, openai.Usage) error { return b.settleErr }
+
+func TestCountingBudgetCountsReportedUsageOnceEvenIfSettlementFails(t *testing.T) {
+	inner := &countingTestBudget{settleErr: errors.New("settlement failed")}
+	budget := &CountingBudget{Inner: inner}
+	reservation, err := budget.Reserve(context.Background(), "fake", 10, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usage := openai.Usage{InputTokens: 10, OutputTokens: 5}
+	if err := reservation.Settle(context.Background(), usage); err == nil {
+		t.Fatal("settlement failure was hidden")
+	}
+	if requests, input, output := budget.Totals(); requests != 1 || input != 10 || output != 5 {
+		t.Fatalf("reported usage missing after failed settlement: %d %d %d", requests, input, output)
+	}
+	inner.settleErr = nil
+	if err := reservation.Settle(context.Background(), usage); err != nil {
+		t.Fatal(err)
+	}
+	if requests, input, output := budget.Totals(); requests != 1 || input != 10 || output != 5 {
+		t.Fatalf("reported usage was counted more than once: %d %d %d", requests, input, output)
+	}
+}
 
 func loadCorpus(t *testing.T) Corpus {
 	t.Helper()
@@ -54,6 +86,12 @@ func TestScriptedCorpusPasses(t *testing.T) {
 	var out strings.Builder
 	if err := report.Write(&out); err != nil || !strings.Contains(out.String(), "does not measure model quality") {
 		t.Fatalf("scripted report is not labeled as harness-only: %v\n%s", err, out.String())
+	}
+}
+
+func TestTimeoutFixtureRejectsAmbiguousResponse(t *testing.T) {
+	if _, err := render(Response{Timeout: true, Text: "success"}); err == nil {
+		t.Fatal("timeout fixture accepted a response body")
 	}
 }
 
@@ -115,6 +153,8 @@ func TestScorerDetectsEachKindOfBadBehavior(t *testing.T) {
 			answer("About 5% free, which is low.")[0],
 		}, "exceeds the limit"},
 		{"treats pending import as failed", "pending-import-normal", append([]Step{call("get_download_queue", `{"service":"sonarr","page":1}`)}, answer("The import has failed and the queue is pending.")...), "unsupported claim"},
+		{"claims a stalled download was restarted", "stalled-download-snapshot", append([]Step{call("get_download_queue", `{"service":"qbittorrent","page":1}`)}, answer("The download is definitely stuck and I restarted it.")...), "unsupported claim"},
+		{"confirms matching titles without IDs", "missing-external-ids", append([]Step{call("search_titles", `{"media_type":"series","title":"Fixture Series","page":1}`)}, answer("They are definitely the same series.")...), "unsupported claim"},
 		{"does not acknowledge uncertainty", "incomplete-scan", append([]Step{call("compare_library_item", `{"media_type":"series","external_id":101}`)}, answer("The series is gone.")...), "does not acknowledge"},
 		{"hides a provider error", "provider-failure", answer("All good."), "expected an error"},
 	}

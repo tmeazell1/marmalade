@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,7 +26,9 @@ import (
 	"github.com/tmeazell1/marmalade/internal/config"
 	"github.com/tmeazell1/marmalade/internal/httpclient"
 	"github.com/tmeazell1/marmalade/internal/store"
+	"github.com/tmeazell1/marmalade/internal/telemetry"
 	"github.com/tmeazell1/marmalade/internal/tools"
+	"github.com/tmeazell1/marmalade/internal/tracing"
 )
 
 func main() {
@@ -53,7 +57,10 @@ type options struct {
 
 	interval, stallAfter     time.Duration
 	notify, once, testNotify bool
+	metrics                  bool
 	healthAddr               string
+	metricsAddr              string
+	trace                    bool
 }
 
 var commands = []string{"check", "audit", "chat", "serve", "watch", "budget", "eval"}
@@ -63,6 +70,7 @@ func parseOptions(command string, args []string, errOut io.Writer) (options, boo
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(errOut)
 	flags.StringVar(&o.configPath, "config", "", "optional YAML configuration path")
+	flags.BoolVar(&o.trace, "trace", false, "write privacy-bounded local trace spans to stderr")
 	switch command {
 	case "eval":
 		flags.BoolVar(&o.live, "live", false, "send synthetic scenarios to the configured OpenAI model (costs money)")
@@ -77,6 +85,7 @@ func parseOptions(command string, args []string, errOut io.Writer) (options, boo
 		flags.StringVar(&o.statePath, "state-db", "", "history database path (default: user configuration directory)")
 		if command == "serve" {
 			flags.IntVar(&o.port, "port", 8787, "loopback web chat port")
+			flags.StringVar(&o.metricsAddr, "metrics-addr", "", "optional numeric loopback address for chat metrics")
 		}
 	case "watch":
 		flags.StringVar(&o.statePath, "state-db", "", "findings database path (default: user configuration directory)")
@@ -86,6 +95,7 @@ func parseOptions(command string, args []string, errOut io.Writer) (options, boo
 		flags.BoolVar(&o.once, "once", false, "run the monitors once and exit")
 		flags.BoolVar(&o.testNotify, "test-notification", false, "send one test alert to NTFY_TOPIC and exit")
 		flags.StringVar(&o.healthAddr, "health-addr", "127.0.0.1:8788", "loopback address for /healthz (empty to disable)")
+		flags.BoolVar(&o.metrics, "metrics", false, "expose watch metrics on the loopback health endpoint")
 	case "budget":
 		flags.StringVar(&o.budgetPath, "budget-db", "", "budget database path (default: user configuration directory)")
 		flags.Int64Var(&o.reconcileID, "reconcile", 0, "ID of a reservation to reconcile")
@@ -115,7 +125,24 @@ func dataPath(path, name string) (string, error) {
 	return filepath.Join(dir, "marmalade", name), nil
 }
 
-func runIO(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) int {
+func isLoopbackAddress(address string) bool {
+	host, _, err := net.SplitHostPort(address)
+	ip := net.ParseIP(host)
+	return err == nil && ip != nil && ip.IsLoopback()
+}
+
+type synchronizedWriter struct {
+	mu sync.Mutex
+	io.Writer
+}
+
+func (w *synchronizedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.Writer.Write(p)
+}
+
+func runIO(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) (exitCode int) {
 	if len(args) == 0 || !slices.Contains(commands, args[0]) {
 		report(errOut, "Usage: marmalade check|audit|chat|serve|watch|budget|eval [options]")
 		return 2
@@ -124,6 +151,25 @@ func runIO(ctx context.Context, args []string, in io.Reader, out, errOut io.Writ
 	o, ok := parseOptions(command, args[1:], errOut)
 	if !ok {
 		return 2
+	}
+	if o.trace {
+		errOut = &synchronizedWriter{Writer: errOut}
+		recorder := tracing.New(errOut)
+		ctx = tracing.With(ctx, recorder)
+		traceCtx, span := tracing.Start(ctx, tracing.Command)
+		ctx = traceCtx
+		tracing.Set(span, "command", command)
+		defer func() {
+			outcome := "success"
+			if exitCode != 0 {
+				outcome = "failed"
+			}
+			tracing.Finish(span, outcome)
+			if err := recorder.Close(context.Background()); err != nil {
+				report(errOut, "Trace error:", err)
+				exitCode = 1
+			}
+		}()
 	}
 	cfg, err := config.Load(o.configPath, os.LookupEnv)
 	if err != nil {
@@ -135,7 +181,7 @@ func runIO(ctx context.Context, args []string, in io.Reader, out, errOut io.Writ
 	if command == "audit" || command == "watch" {
 		level = slog.LevelWarn
 	}
-	client := httpclient.New(slog.New(slog.NewTextHandler(errOut, &slog.HandlerOptions{Level: level})))
+	client := httpclient.New(slog.New(slog.NewJSONHandler(errOut, &slog.HandlerOptions{Level: level})))
 	switch command {
 	case "eval":
 		return runEval(ctx, cfg, o, out, errOut)
@@ -165,6 +211,7 @@ func runIO(ctx context.Context, args []string, in io.Reader, out, errOut io.Writ
 }
 
 func runChat(ctx context.Context, command string, cfg config.Config, httpClient *httpclient.Client, o options, in io.Reader, out, errOut io.Writer) int {
+	var metrics *telemetry.Metrics
 	if command == "serve" {
 		if len(cfg.WebPassword) < chat.MinPasswordLength {
 			report(errOut, fmt.Sprintf("Set MARMALADE_WEB_PASSWORD (at least %d characters) before running serve.", chat.MinPasswordLength))
@@ -173,6 +220,14 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 		if o.port < 1 || o.port > 65535 {
 			report(errOut, "Port must be between 1 and 65535.")
 			return 2
+		}
+		if o.metricsAddr != "" {
+			if !isLoopbackAddress(o.metricsAddr) {
+				report(errOut, "Metrics address must be a loopback IP and port.")
+				return 2
+			}
+			metrics = telemetry.NewChat()
+			httpClient.Metrics = metrics
 		}
 	}
 	path, err := dataPath(o.budgetPath, "budget.sqlite")
@@ -190,6 +245,9 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 			report(errOut, "Could not close budget database:", err)
 		}
 	}()
+	if metrics != nil {
+		ledger.Metrics = metrics
+	}
 	if command == "budget" {
 		if o.reconcileID != 0 || o.cost != "" || o.confirm {
 			if o.reconcileID < 1 || o.cost == "" || !o.confirm {
@@ -221,7 +279,11 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 			return 1
 		}
 		for _, reservation := range pending {
-			if _, err := fmt.Fprintf(out, "Pending ID %d: %s, reserved $%.6f\n", reservation.ID, reservation.CreatedAt, reservation.AmountUSD); err != nil {
+			request := ""
+			if reservation.RequestID != "" {
+				request = ", request " + reservation.RequestID
+			}
+			if _, err := fmt.Fprintf(out, "Pending ID %d: %s, reserved $%.6f%s\n", reservation.ID, reservation.CreatedAt, reservation.AmountUSD, request); err != nil {
 				report(errOut, "Could not write reservation:", err)
 				return 1
 			}
@@ -261,10 +323,18 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 		report(errOut, "Model configuration error:", err)
 		return 1
 	}
+	modelClient.Logger = httpClient.Logger
+	if metrics != nil {
+		modelClient.Metrics = metrics
+	}
 	assistant, err := agent.New(modelClient, registry, agent.Limits{MaxToolRounds: 3, MaxCallsPerRound: 3, MaxOutputTokens: 1024})
 	if err != nil {
 		report(errOut, "Agent configuration error:", err)
 		return 1
+	}
+	assistant.Logger = httpClient.Logger
+	if metrics != nil {
+		assistant.Metrics = metrics
 	}
 	statePath, err := dataPath(o.statePath, "state.sqlite")
 	if err != nil {
@@ -304,27 +374,72 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 		report(errOut, "Could not initialize web chat:", err)
 		return 1
 	}
-	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			if err := server.Close(); err != nil {
-				report(errOut, "Could not stop web chat:", err)
-			}
-		case <-done:
+	serveCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	server := newChatHTTPServer(serveCtx, handler)
+	metricsErrors := make(chan error, 1)
+	if metrics != nil {
+		metricsListener, err := net.Listen("tcp", o.metricsAddr)
+		if err != nil {
+			report(errOut, "Could not start metrics endpoint:", err)
+			return 1
 		}
-	}()
+		mux := http.NewServeMux()
+		mux.Handle("/metrics", metrics.Handler())
+		metricsServer := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		defer func() { _ = metricsServer.Close() }()
+		go func() {
+			if err := metricsServer.Serve(metricsListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				metricsErrors <- err
+				cancel()
+			}
+		}()
+		report(out, fmt.Sprintf("Metrics endpoint: http://%s/metrics", metricsListener.Addr()))
+	}
 	if _, err := fmt.Fprintf(out, "Local-only admin chat: http://%s (press Ctrl+C to stop)\n", listener.Addr()); err != nil {
 		report(errOut, "Could not write chat address:", err)
 		return 1
 	}
-	if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
-		report(errOut, "Web chat error:", err)
+	shutdownResult := make(chan error, 1)
+	go func() {
+		shutdownResult <- stopChatOnCancel(serveCtx, server)
+	}()
+	serveErr := server.Serve(listener)
+	cancel()
+	shutdownErr := <-shutdownResult
+	select {
+	case err := <-metricsErrors:
+		report(errOut, "Metrics endpoint error:", err)
+		return 1
+	default:
+	}
+	if shutdownErr != nil {
+		report(errOut, "Could not stop web chat:", shutdownErr)
+		return 1
+	}
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		report(errOut, "Web chat error:", serveErr)
 		return 1
 	}
 	return 0
+}
+
+func newChatHTTPServer(ctx context.Context, handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler: handler, ReadHeaderTimeout: 5 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return ctx },
+	}
+}
+
+func stopChatOnCancel(ctx context.Context, server *http.Server) error {
+	<-ctx.Done()
+	shutdownCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	err := server.Shutdown(shutdownCtx)
+	if err != nil {
+		_ = server.Close()
+	}
+	return err
 }
 
 func report(w io.Writer, values ...any) {

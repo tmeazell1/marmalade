@@ -46,6 +46,19 @@ func (r *Registry) permitted(tool registered) bool {
 	return tool.tier.valid() && tool.tier <= r.ceiling && tool.tier != TierForbidden
 }
 
+// TelemetryName bounds tool names used in diagnostic logs and metric labels.
+func TelemetryName(name string) string {
+	switch name {
+	case "get_service_health", "get_download_queue", "get_failed_downloads",
+		"get_missing_media", "get_disk_status", "compare_library_item",
+		"get_indexer_status", "get_series_episodes", "get_jellyfin_episodes",
+		"search_titles", "get_season_episodes":
+		return name
+	default:
+		return "other"
+	}
+}
+
 // add registers tools at a tier. It rejects missing or invalid tiers, empty
 // names, and duplicates so a misdeclared tool cannot be silently exposed.
 func (r *Registry) add(tier Tier, tools map[string]entry) error {

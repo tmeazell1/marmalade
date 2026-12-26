@@ -25,7 +25,7 @@ func (b *CountingBudget) Reserve(ctx context.Context, model string, requestBytes
 	return &countingReservation{inner: reservation, parent: b}, nil
 }
 
-// Totals returns the number of settled requests and their provider-reported tokens.
+// Totals returns requests with valid provider usage, including unsettled requests.
 func (b *CountingBudget) Totals() (requests int, input, output int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -35,13 +35,18 @@ func (b *CountingBudget) Totals() (requests int, input, output int64) {
 type countingReservation struct {
 	inner  openai.Reservation
 	parent *CountingBudget
+	once   sync.Once
 }
 
 func (r *countingReservation) Settle(ctx context.Context, usage openai.Usage) error {
-	r.parent.mu.Lock()
-	r.parent.requests++
-	r.parent.inputTokens += int64(usage.InputTokens)
-	r.parent.outTokens += int64(usage.OutputTokens)
-	r.parent.mu.Unlock()
+	if usage.InputTokens > 0 && usage.OutputTokens >= 0 {
+		r.once.Do(func() {
+			r.parent.mu.Lock()
+			defer r.parent.mu.Unlock()
+			r.parent.requests++
+			r.parent.inputTokens += int64(usage.InputTokens)
+			r.parent.outTokens += int64(usage.OutputTokens)
+		})
+	}
 	return r.inner.Settle(ctx, usage)
 }

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/tmeazell1/marmalade/internal/agent/openai"
+	"github.com/tmeazell1/marmalade/internal/obs"
 )
 
 func TestPhase1LedgerUpgradesAndKeepsSettlementSource(t *testing.T) {
@@ -49,6 +50,41 @@ func TestPhase1LedgerUpgradesAndKeepsSettlementSource(t *testing.T) {
 	status, err := ledger.Status(context.Background())
 	if err != nil || status.Unsettled != 1 {
 		t.Fatalf("pending reservation lost in upgrade: %+v %v", status, err)
+	}
+	pending, err := ledger.Pending(context.Background())
+	if err != nil || len(pending) != 1 || pending[0].RequestID != "" {
+		t.Fatalf("legacy pending reservation should not invent an ID: %+v %v", pending, err)
+	}
+}
+
+func TestRequestIDTracksReservationThroughSettlement(t *testing.T) {
+	ledger, err := Open(filepath.Join(t.TempDir(), "budget.sqlite"), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ledger.Close() }()
+	ctx := obs.With(context.Background(), obs.Model, "0123456789abcdef")
+	reservation, err := ledger.Reserve(ctx, modelName, 10, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := ledger.Pending(ctx)
+	if err != nil || len(pending) != 1 || pending[0].RequestID != "0123456789abcdef" {
+		t.Fatalf("correlation missing from reservation: %+v, %v", pending, err)
+	}
+	if _, err := ledger.Reserve(ctx, modelName, 10, 100); err == nil {
+		t.Fatal("duplicate request ID accepted")
+	}
+	invalid := obs.With(context.Background(), obs.Model, "private-title")
+	if _, err := ledger.Reserve(invalid, modelName, 10, 100); err == nil {
+		t.Fatal("invalid correlation ID accepted")
+	}
+	if err := reservation.Settle(ctx, openai.Usage{InputTokens: 10, OutputTokens: 1}); err != nil {
+		t.Fatal(err)
+	}
+	var requestID string
+	if err := ledger.db.QueryRow(`SELECT request_id FROM reservations WHERE state='settled'`).Scan(&requestID); err != nil || requestID != "0123456789abcdef" {
+		t.Fatalf("correlation missing after settlement: %q, %v", requestID, err)
 	}
 }
 

@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"github.com/tmeazell1/marmalade/internal/tracing"
 )
 
 const maxBody = 1 << 20
@@ -33,6 +35,9 @@ func isTimeout(err error) bool {
 type Client struct {
 	HTTP    *http.Client
 	Logger  *slog.Logger
+	Metrics interface {
+		ObserveService(service, outcome string, duration time.Duration)
+	}
 	Retries int
 	Backoff time.Duration
 }
@@ -55,7 +60,26 @@ func (c *Client) Do(req *http.Request, service string) ([]byte, error) {
 }
 
 // DoLimit behaves like Do, with an explicit maximum response size.
-func (c *Client) DoLimit(req *http.Request, service string, limit int64) ([]byte, error) {
+func (c *Client) DoLimit(req *http.Request, service string, limit int64) (result []byte, resultErr error) {
+	ctx, span := tracing.Start(req.Context(), tracing.Service)
+	tracing.Set(span, "service", service)
+	defer func() {
+		outcome := "success"
+		var timeout *TimeoutError
+		if errors.As(resultErr, &timeout) {
+			outcome = "timeout"
+		} else if resultErr != nil {
+			outcome = "failed"
+		}
+		tracing.Finish(span, outcome)
+		if err := tracing.Error(ctx); err != nil {
+			result, resultErr = nil, err
+		}
+	}()
+	if err := tracing.Error(ctx); err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
 	if limit <= 0 {
 		return nil, fmt.Errorf("invalid response size limit")
 	}
@@ -76,11 +100,14 @@ func (c *Client) DoLimit(req *http.Request, service string, limit int64) ([]byte
 			case <-timer.C:
 			}
 		}
+		started := time.Now()
 		resp, err := c.HTTP.Do(req)
 		if err != nil {
-			if c.Logger != nil {
-				c.Logger.Warn("service request failed", "service", service, "method", req.Method)
+			outcome := "failed"
+			if isTimeout(err) || isTimeout(req.Context().Err()) {
+				outcome = "timeout"
 			}
+			c.logAttempt(req.Context(), service, req.Method, outcome, 0, attempt+1, time.Since(started))
 			if req.Context().Err() != nil || attempt == attempts-1 {
 				if isTimeout(err) || isTimeout(req.Context().Err()) {
 					return nil, &TimeoutError{}
@@ -91,9 +118,18 @@ func (c *Client) DoLimit(req *http.Request, service string, limit int64) ([]byte
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 		_ = resp.Body.Close()
-		if c.Logger != nil {
-			c.Logger.Info("service response", "service", service, "method", req.Method, "status", resp.StatusCode)
+		outcome := "success"
+		switch {
+		case resp.StatusCode < 200 || resp.StatusCode >= 300:
+			outcome = "http_error"
+		case readErr != nil && isTimeout(readErr):
+			outcome = "timeout"
+		case readErr != nil:
+			outcome = "read_error"
+		case int64(len(body)) > limit:
+			outcome = "oversized"
 		}
+		c.logAttempt(req.Context(), service, req.Method, outcome, resp.StatusCode, attempt+1, time.Since(started))
 		if resp.StatusCode >= 500 && attempt < attempts-1 {
 			continue
 		}
@@ -101,6 +137,9 @@ func (c *Client) DoLimit(req *http.Request, service string, limit int64) ([]byte
 			return nil, &StatusError{Code: resp.StatusCode}
 		}
 		if readErr != nil {
+			if isTimeout(readErr) || isTimeout(req.Context().Err()) {
+				return nil, &TimeoutError{}
+			}
 			return nil, fmt.Errorf("could not read service response")
 		}
 		if int64(len(body)) > limit {
@@ -109,6 +148,32 @@ func (c *Client) DoLimit(req *http.Request, service string, limit int64) ([]byte
 		return body, nil
 	}
 	return nil, fmt.Errorf("request failed")
+}
+
+func (c *Client) logAttempt(ctx context.Context, service, method, outcome string, status, attempt int, elapsed time.Duration) {
+	if c.Metrics != nil {
+		c.Metrics.ObserveService(service, outcome, elapsed)
+	}
+	if c.Logger == nil {
+		return
+	}
+	switch service {
+	case "Sonarr", "Radarr", "Prowlarr", "Jellyfin", "SABnzbd", "qBittorrent", "ntfy":
+	default:
+		service = "other"
+	}
+	switch method {
+	case http.MethodGet, http.MethodPost:
+	default:
+		method = "other"
+	}
+	level := slog.LevelInfo
+	if outcome != "success" {
+		level = slog.LevelWarn
+	}
+	c.Logger.Log(ctx, level, "service_request",
+		"service", service, "method", method, "outcome", outcome,
+		"http_status", status, "attempt", attempt, "duration_ms", elapsed.Milliseconds())
 }
 
 func NewRequest(ctx context.Context, method, rawURL string, body io.Reader) (*http.Request, error) {

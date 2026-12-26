@@ -30,8 +30,73 @@ truncated check leaves it open.
 
 `http://127.0.0.1:8788/healthz` (watch) returns 503 when no run has finished
 yet, the last run is more than two intervals old, no check completed, or alert
-delivery is failing. It includes the last run's ID and status but no findings.
-A service being down is a finding, not a failing health check.
+delivery is failing. It also returns 503 for any incomplete check or failed
+run, including persistence errors or a failed opt-in trace output. A service
+outage can make a run incomplete and therefore degrade health. It includes the
+last run's ID and status but no findings. An unexpected health-listener failure
+stops the watcher with a nonzero exit.
+`watch --once` exits nonzero when any check is incomplete or the run fails.
+
+## Watch metrics
+
+Run `go run .\cmd\marmalade watch --metrics` to enable Prometheus metrics at
+`http://127.0.0.1:8788/metrics`. They share the health listener, which accepts
+only a numeric loopback address. Metrics are disabled by default and cannot be
+used with `--once`, `--test-notification`, or an empty `--health-addr`.
+Stop the watcher or restart it without `--metrics` to disable them.
+
+The endpoint has no authentication or TLS. It is for local scrapers only:
+do not forward or proxy it remotely. A remote collector would need a separate
+review of authentication, TLS, firewall rules, and data retention.
+
+The current process reports watch run outcomes and durations, the time of its
+last complete run, service HTTP attempt outcomes and durations, active
+persisted finding counts by severity and check category, and notification
+delivery outcomes. Labels are fixed categories; titles, paths, URLs,
+credentials, and IDs are excluded. Counters and the last-complete timestamp
+reset when the process restarts. The finding snapshot is populated after the
+first successful state update and includes findings from incomplete scopes.
+Before that, finding samples are absent and the snapshot timestamp is zero;
+use the snapshot timestamp to detect stale counts.
+## Chat metrics
+
+Run `go run .\cmd\marmalade serve --metrics-addr 127.0.0.1:8789` to expose
+chat metrics at `http://127.0.0.1:8789/metrics`. This is a separate,
+unauthenticated numeric-loopback listener, disabled by default; do not proxy it
+remotely. Restart `serve` without the flag to disable it. Watch and chat are
+separate processes and need separate scrape targets.
+
+Chat reports service attempts, tool and model call outcomes and durations,
+provider-reported token counts, and successfully settled conservative ledger
+charges. Charges are local estimates, **not provider invoices**; an exceeded
+reservation may include the ledger's blocking sentinel. Token counts can
+include reported usage from a request whose settlement failed. Metrics are
+process-local and reset on restart. A metric with labels has no sample until
+the corresponding event occurs; an empty scrape is possible before activity.
+
+The optional [Grafana dashboard](marmalade-dashboard.json) can be imported into
+a local Grafana instance using a Prometheus data source that scrapes both
+endpoints. Its service success ratio is based on observed request attempts,
+not continuous availability, and has no sample when there are no attempts.
+It shows estimated ledger charges and provider-reported tokens, not
+provider-reported monetary cost. Configure Grafana and Prometheus access,
+retention, authentication, and TLS separately before any remote exposure.
+
+## Local traces
+
+Add `--trace` to a command to emit privacy-bounded OpenTelemetry spans as JSON
+events on stderr, alongside other diagnostic logs. Tracing is disabled by
+default; there is no remote exporter. Spans contain random trace/span IDs,
+timestamps, duration, and fixed command/service/tool/outcome attributes, not
+prompts, responses, titles, paths, credentials, or request URLs. The span IDs
+are separate from the existing log and budget correlation IDs.
+
+Treat captured diagnostic files as private: other plain-text diagnostics can
+still contain sensitive information. A trace-output failure fails the affected
+operation and degrades watch health; subsequent traced model calls are blocked.
+It can occur after a notification or model request was already sent, so a
+failed operation does not prove that no external action occurred. Omit
+`--trace` on restart to turn tracing off.
 
 ## Checking spend
 
@@ -51,6 +116,9 @@ records, at least five minutes after it started):
 go run .\cmd\marmalade budget --reconcile <id> --verified-cost <usd> --confirm
 ```
 
+New pending reservations include the same random request ID as the
+`model_request` diagnostic log. Older reservations have no request ID.
+
 ## Live model evaluation
 
 ```powershell
@@ -68,6 +136,8 @@ harness and policy, not model judgment.
 | --- | --- |
 | Model calls | Stop `chat` / `serve` / `eval --live` (Ctrl+C) |
 | Alerts | Restart `watch` without `--notify` |
+| Metrics | Restart `watch` without `--metrics` and `serve` without `--metrics-addr` |
+| Traces | Restart the command without `--trace` |
 | Web access | Stop `serve`; it only listens on `127.0.0.1` |
 | Monitoring | Stop `watch` (Ctrl+C; state is saved after every run) |
 
@@ -114,4 +184,4 @@ reset effects above. Never overwrite `budget.sqlite` without keeping a copy.
 The web chat is plain HTTP on `127.0.0.1` with a password, 12-hour sessions, and
 lockout after five wrong passwords. It is not safe to expose or forward. Remote
 or phone access needs TLS, per-user accounts, and role limits designed first
-(Phase 4). The `/healthz` endpoint is also loopback-only.
+(Phase 4). The `/healthz` and optional `/metrics` endpoints are also loopback-only.

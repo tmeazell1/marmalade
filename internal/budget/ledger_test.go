@@ -2,6 +2,7 @@ package budget
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -49,6 +50,41 @@ func TestReservationsPersistAndSettle(t *testing.T) {
 	}
 	if err := reservation.Settle(context.Background(), openai.Usage{InputTokens: 1000, OutputTokens: 50}); err == nil {
 		t.Fatal("duplicate settlement was accepted")
+	}
+}
+
+func TestStoppedLedgerBackupRetainsUnsettledReservation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "budget.sqlite")
+	ledger, err := Open(path, 0.5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.Reserve(context.Background(), modelName, 100, 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup := filepath.Join(dir, "backup.sqlite")
+	if err := os.WriteFile(backup, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := Open(backup, 0.5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = restored.Close() }()
+	status, err := restored.Status(context.Background())
+	if err != nil || status.Unsettled != 1 {
+		t.Fatalf("restored reservation: %+v, %v", status, err)
+	}
+	if _, err := restored.Reserve(context.Background(), modelName, 100, 100); err == nil {
+		t.Fatal("restored reservation did not block overspending")
 	}
 }
 

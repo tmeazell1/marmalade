@@ -33,7 +33,7 @@ func (r *recorder) Notify(_ context.Context, events []store.Event) error {
 	return nil
 }
 
-func TestHealthSeparatesMonitorFailuresFromServiceOutages(t *testing.T) {
+func TestHealthReportsIncompleteChecksAndNotificationFailures(t *testing.T) {
 	state, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -60,13 +60,13 @@ func TestHealthSeparatesMonitorFailuresFromServiceOutages(t *testing.T) {
 		return rec.Code, decoded
 	}
 
-	// A detected outage is a finding; the monitor itself is working.
-	if err := runner.RunOnce(context.Background()); err != nil {
-		t.Fatal(err)
+	// An outage leaves other checks incomplete, so the run is degraded.
+	if err := runner.RunOnce(context.Background()); err == nil {
+		t.Fatal("incomplete run should return an error")
 	}
 	code, health := body()
-	if code != http.StatusOK || health["last_run_status"] != "partial" || health["last_run_id"] == "" {
-		t.Fatalf("outage should not fail health: %d %v", code, health)
+	if code != http.StatusServiceUnavailable || health["last_run_status"] != "partial" || health["last_run_id"] == "" {
+		t.Fatalf("incomplete run reported healthy: %d %v", code, health)
 	}
 	if strings.Contains(rec(t, runner), "unreachable") {
 		t.Fatal("health leaked finding details")
@@ -74,8 +74,8 @@ func TestHealthSeparatesMonitorFailuresFromServiceOutages(t *testing.T) {
 
 	// No completed check means the monitor cannot see anything.
 	result = monitors.Result{Failures: []monitors.Failure{{Check: "reachability:sonarr", Status: obs.Timeout}}}
-	if err := runner.RunOnce(context.Background()); err != nil {
-		t.Fatal(err)
+	if err := runner.RunOnce(context.Background()); err == nil {
+		t.Fatal("timed-out checks should return an error")
 	}
 	if code, health := body(); code != http.StatusServiceUnavailable || health["status"] != "degraded" || health["last_run_status"] != "timeout" {
 		t.Fatalf("blind monitor reported healthy: %d %v", code, health)
@@ -99,6 +99,67 @@ func TestHealthSeparatesMonitorFailuresFromServiceOutages(t *testing.T) {
 	}
 	if code, _ := body(); code != http.StatusOK {
 		t.Fatalf("health did not recover: %d", code)
+	}
+}
+
+func TestHealthReportsPersistenceFailureAfterSuccessfulRun(t *testing.T) {
+	state, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := &Runner{
+		Check: func(context.Context, time.Time) monitors.Result {
+			return monitors.Result{Completed: []string{"disk"}}
+		},
+		Store: state, Log: io.Discard, Interval: time.Minute,
+		Redact: func(s string) string { return s },
+	}
+	if err := runner.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.RunOnce(context.Background()); err == nil {
+		t.Fatal("expected persistence failure")
+	}
+	w := httptest.NewRecorder()
+	runner.Health(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "run_failed") {
+		t.Fatalf("persistence failure reported healthy: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestRunOnceDoesNotPersistTimedOutCheck(t *testing.T) {
+	state, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = state.Close() }()
+	now := time.Now()
+	f := finding.Finding{Scope: "disk", DedupeKey: "disk|fixture", Severity: finding.Warning}
+	if err := state.Apply(context.Background(), []finding.Finding{f}, []string{"disk"}, now); err != nil {
+		t.Fatal(err)
+	}
+	runner := &Runner{
+		Check: func(ctx context.Context, _ time.Time) monitors.Result {
+			<-ctx.Done()
+			return monitors.Result{Completed: []string{"disk"}}
+		},
+		Store: state, Log: io.Discard, Interval: time.Millisecond,
+		Redact: func(s string) string { return s },
+	}
+	if err := runner.RunOnce(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded, got %v", err)
+	}
+	events, err := state.Pending(context.Background(), now, time.Hour)
+	if err != nil || len(events) != 1 || events[0].Finding.DedupeKey != f.DedupeKey {
+		t.Fatalf("timed-out check changed finding state: %+v, %v", events, err)
+	}
+	w := httptest.NewRecorder()
+	runner.Health(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("timed-out run reported healthy: %d %s", w.Code, w.Body.String())
 	}
 }
 

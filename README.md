@@ -96,17 +96,22 @@ details. The first run may report many existing problems, such as old failed
 SABnzbd history entries; clear them in the app to resolve them. Failed
 deliveries are retried on the next run.
 
-`http://127.0.0.1:8788/healthz` is for the monitor itself: 200 only when a run
-finished recently, at least one check completed, and alert delivery is not
-failing; otherwise 503 with a `status` of `starting`, `stale`, or `degraded`.
-It reports the last run's ID and status but never findings, and a service
-being down is a finding, not a failing health check (`--health-addr ""`
-disables it). `--once` runs a single cycle, which suits an
+`http://127.0.0.1:8788/healthz` returns 200 only after a recent, complete
+run with successful persistence and alert delivery; otherwise it returns 503.
+A service outage can make a run incomplete. Health includes the last run's ID
+and status, not finding details (`--health-addr ""` disables it). `--once`
+runs a single cycle and exits nonzero for incomplete checks, which suits an
 external scheduler; stall detection needs runs less than three intervals apart.
 State is stored in `%APPDATA%\marmalade\state.sqlite` (`--state-db`) and is
 upgraded automatically; a database from a newer release is refused. Run only
 one `watch` process per state database. Each run is recorded with a random run
 ID and its status.
+
+For opt-in Prometheus watch metrics, run `watch --metrics`. For chat metrics,
+run `serve --metrics-addr 127.0.0.1:8789`. Both endpoints are loopback-only,
+unauthenticated, disabled by default, and process-local. Add `--trace` to
+write privacy-bounded local spans to stderr. See [operations](docs/operations.md)
+for limitations, failure behavior, and the optional dashboard.
 
 ## Read-only integration clients
 

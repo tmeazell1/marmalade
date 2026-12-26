@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -20,6 +21,47 @@ func open(t *testing.T) *Store {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 	return s
+}
+
+func TestStoppedDatabaseBackupRestoresFindingsAndHistory(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.sqlite")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, now := context.Background(), time.Now()
+	f := finding.Finding{Scope: "disk", DedupeKey: "disk|fixture", Source: "sonarr", Severity: finding.Warning, Title: "Fixture"}
+	if err := s.Apply(ctx, []finding.Finding{f}, []string{"disk"}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveExchange(ctx, "fixture", "question", "answer", "[]", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup := filepath.Join(dir, "backup.sqlite")
+	if err := os.WriteFile(backup, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := Open(backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = restored.Close() }()
+	events, err := restored.Pending(ctx, now, time.Hour)
+	if err != nil || len(events) != 1 || events[0].Finding.Title != "Fixture" {
+		t.Fatalf("restored findings: %+v, %v", events, err)
+	}
+	var count int
+	if err := restored.db.QueryRow(`SELECT COUNT(*) FROM exchanges WHERE conversation = 'fixture'`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("restored history count = %d, %v", count, err)
+	}
 }
 
 func TestFindingLifecycle(t *testing.T) {

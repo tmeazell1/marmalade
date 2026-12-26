@@ -71,6 +71,12 @@ func Run(ctx context.Context, s Scenario, model agent.Model) (Result, error) {
 	}
 	client := httpclient.New(nil)
 	client.Retries = 0
+	for _, response := range s.Fixture {
+		if response.Timeout {
+			client.HTTP.Timeout = 200 * time.Millisecond
+			break
+		}
+	}
 	registry, err := tools.New(config.Config{
 		Sonarr: service("sonarr"), Radarr: service("radarr"), Prowlarr: service("prowlarr"),
 		Jellyfin: service("jellyfin"), SABnzbd: service("sabnzbd"), QBittorrent: service("qbittorrent"),

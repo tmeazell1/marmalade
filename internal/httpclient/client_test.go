@@ -2,6 +2,7 @@ package httpclient
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -38,6 +39,57 @@ func TestRetriesOnlyGETAndRedactsLogs(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "fake-secret") || strings.Contains(logs.String(), server.URL) {
 		t.Fatal("request URL or secret appeared in logs")
+	}
+}
+
+func TestStructuredRequestLogOmitsUntrustedValues(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, "private-title fake-secret")
+	}))
+	defer server.Close()
+	var logs strings.Builder
+	client := New(slog.New(slog.NewJSONHandler(&logs, nil)))
+	req, err := NewRequest(context.Background(), http.MethodGet, server.URL+"/private-path?key=fake-secret", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "fake-secret")
+	if _, err := client.Do(req, "private-title"); err == nil {
+		t.Fatal("expected an HTTP error")
+	}
+	for _, private := range []string{"private-title", "private-path", "fake-secret", server.URL} {
+		if strings.Contains(logs.String(), private) {
+			t.Fatalf("request log leaked %q", private)
+		}
+	}
+	var entry map[string]any
+	if err := json.Unmarshal([]byte(logs.String()), &entry); err != nil {
+		t.Fatalf("request log is not JSON: %v", err)
+	}
+	if entry["msg"] != "service_request" || entry["service"] != "other" || entry["outcome"] != "http_error" || entry["http_status"] != float64(http.StatusUnauthorized) {
+		t.Fatalf("unexpected request log: %v", entry)
+	}
+}
+
+func TestResponseBodyTimeoutIsTyped(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	client := New(nil)
+	client.Retries = 0
+	client.HTTP.Timeout = 50 * time.Millisecond
+	req, err := NewRequest(context.Background(), http.MethodGet, server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Do(req, "Sonarr")
+	var timeout *TimeoutError
+	if !errors.As(err, &timeout) {
+		t.Fatalf("body timeout was not typed: %v", err)
 	}
 }
 

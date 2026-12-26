@@ -1,0 +1,91 @@
+{
+  "title": "Marmalade local operations",
+  "uid": "marmalade-local",
+  "schemaVersion": 39,
+  "version": 1,
+  "tags": ["marmalade"],
+  "timezone": "browser",
+  "refresh": "30s",
+  "time": {"from": "now-6h", "to": "now"},
+  "templating": {
+    "list": [{
+      "name": "datasource",
+      "label": "Prometheus",
+      "type": "datasource",
+      "query": "prometheus",
+      "refresh": 1
+    }]
+  },
+  "panels": [
+    {
+      "id": 1, "type": "text", "title": "Local telemetry and billing",
+      "gridPos": {"x": 0, "y": 0, "w": 24, "h": 4},
+      "options": {
+        "mode": "markdown",
+        "content": "Scrape the opt-in loopback watch and chat endpoints separately. Metrics reset when each process restarts; absent samples are not proof of health. The ledger charge is a conservative local estimate, not a provider invoice. Provider-reported monetary cost is not available; compare billing in the provider console. No media titles or paths are shown."
+      }
+    },
+    {
+      "id": 2, "type": "timeseries", "title": "Service request success ratio (5m)",
+      "gridPos": {"x": 0, "y": 4, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "percentunit"}, "overrides": []},
+      "targets": [{
+        "refId": "A", "legendFormat": "{{service}}",
+        "expr": "((sum by (service) (rate(marmalade_service_request_attempts_total{outcome=\"success\"}[5m])) or (sum by (service) (rate(marmalade_service_request_attempts_total[5m])) * 0)) / sum by (service) (rate(marmalade_service_request_attempts_total[5m]))) and (sum by (service) (rate(marmalade_service_request_attempts_total[5m])) > 0)"
+      }]
+    },
+    {
+      "id": 3, "type": "timeseries", "title": "Watch and finding snapshot age",
+      "gridPos": {"x": 12, "y": 4, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
+      "targets": [
+        {"refId": "A", "legendFormat": "Last complete run", "expr": "(time() - marmalade_watch_last_complete_timestamp_seconds) and (marmalade_watch_last_complete_timestamp_seconds > 0)"},
+        {"refId": "B", "legendFormat": "Findings snapshot", "expr": "(time() - marmalade_watch_findings_snapshot_timestamp_seconds) and (marmalade_watch_findings_snapshot_timestamp_seconds > 0)"}
+      ]
+    },
+    {
+      "id": 4, "type": "timeseries", "title": "Watch runs and notification failures (24h)",
+      "gridPos": {"x": 0, "y": 12, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "targets": [
+        {"refId": "A", "legendFormat": "Runs: {{outcome}}", "expr": "sum by (outcome) (increase(marmalade_watch_runs_total[24h]))"},
+        {"refId": "B", "legendFormat": "Notification failures: {{destination}}", "expr": "sum by (destination) (increase(marmalade_notification_deliveries_total{outcome=\"failed\"}[24h]))"}
+      ]
+    },
+    {
+      "id": 5, "type": "timeseries", "title": "Active findings by severity",
+      "gridPos": {"x": 12, "y": 12, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "targets": [{"refId": "A", "legendFormat": "{{severity}}", "expr": "sum by (severity) (marmalade_watch_active_findings)"}]
+    },
+    {
+      "id": 6, "type": "timeseries", "title": "Tool duration p95 (5m)",
+      "gridPos": {"x": 0, "y": 20, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
+      "targets": [{"refId": "A", "legendFormat": "{{tool}}", "expr": "histogram_quantile(0.95, sum by (le, tool) (rate(marmalade_tool_call_duration_seconds_bucket[5m])))"}]
+    },
+    {
+      "id": 7, "type": "timeseries", "title": "Model duration p95 (5m)",
+      "gridPos": {"x": 12, "y": 20, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
+      "targets": [{"refId": "A", "legendFormat": "{{outcome}}", "expr": "histogram_quantile(0.95, sum by (le, outcome) (rate(marmalade_model_request_duration_seconds_bucket[5m])))"}]
+    },
+    {
+      "id": 8, "type": "timeseries", "title": "Provider-reported tokens per second",
+      "gridPos": {"x": 0, "y": 28, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "targets": [{"refId": "A", "legendFormat": "{{direction}}", "expr": "sum by (direction) (rate(marmalade_model_provider_tokens_total[5m]))"}]
+    },
+    {
+      "id": 9, "type": "timeseries", "title": "Conservative ledger charges (24h, USD)",
+      "gridPos": {"x": 12, "y": 28, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "currencyUSD"}, "overrides": []},
+      "targets": [{"refId": "A", "legendFormat": "{{outcome}}", "expr": "sum by (outcome) (increase(marmalade_model_estimated_ledger_charge_usd_total[24h]))"}]
+    }
+  ]
+}

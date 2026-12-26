@@ -228,6 +228,34 @@ type Event struct {
 	Finding finding.Finding
 }
 
+type FindingCount struct {
+	Severity finding.Severity
+	Scope    string
+	Count    int64
+}
+
+// ActiveCounts returns counts for all unresolved findings, including scopes
+// that were incomplete in the latest monitor run.
+func (s *Store) ActiveCounts(ctx context.Context) ([]FindingCount, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT severity, scope, COUNT(*) FROM findings WHERE resolved_at IS NULL GROUP BY severity, scope`)
+	if err != nil {
+		return nil, fmt.Errorf("could not count active findings: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var counts []FindingCount
+	for rows.Next() {
+		var count FindingCount
+		if err := rows.Scan(&count.Severity, &count.Scope, &count.Count); err != nil {
+			return nil, fmt.Errorf("could not count active findings: %w", err)
+		}
+		counts = append(counts, count)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("could not count active findings: %w", err)
+	}
+	return counts, nil
+}
+
 // Pending returns notifications that have not been delivered yet.
 func (s *Store) Pending(ctx context.Context, now time.Time, remindAfter time.Duration) ([]Event, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT dedupe_key, scope, source, severity, title, detail, first_seen, last_seen,

@@ -44,6 +44,8 @@ type Response struct {
 	Status int             `json:"status"`
 	Body   json.RawMessage `json:"body"`
 	Text   string          `json:"text"`
+	// Timeout blocks until the fixture client's request is canceled.
+	Timeout bool `json:"timeout"`
 	// Repeat expands a one-element JSON array body into that many items. In
 	// the template, the string "{n}" becomes the item number; inside a longer
 	// string it is substituted textually.

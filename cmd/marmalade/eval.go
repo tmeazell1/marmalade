@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -79,6 +80,7 @@ func runEval(ctx context.Context, cfg config.Config, o options, out, errOut io.W
 			report(errOut, "Model configuration error:", clientErr)
 			return 1
 		}
+		client.Logger = slog.New(slog.NewJSONHandler(errOut, nil))
 		result, err = eval.RunAll(ctx, corpus, "live", model, func(eval.Scenario) agent.Model { return client }, o.scenario)
 		_, result.InputTokens, result.OutputTokens = counting.Totals()
 	}

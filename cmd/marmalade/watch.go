@@ -15,10 +15,16 @@ import (
 	"github.com/tmeazell1/marmalade/internal/notify"
 	"github.com/tmeazell1/marmalade/internal/services"
 	"github.com/tmeazell1/marmalade/internal/store"
+	"github.com/tmeazell1/marmalade/internal/telemetry"
+	"github.com/tmeazell1/marmalade/internal/tracing"
 	"github.com/tmeazell1/marmalade/internal/watch"
 )
 
 func runWatch(ctx context.Context, cfg config.Config, client *httpclient.Client, o options, out, errOut io.Writer) int {
+	if o.metrics && (o.once || o.testNotify || o.healthAddr == "") {
+		report(errOut, "Metrics require a running watcher and a loopback health address.")
+		return 2
+	}
 	var ntfy *notify.Ntfy
 	if o.notify || o.testNotify {
 		if cfg.NtfyTopic == "" {
@@ -48,11 +54,15 @@ func runWatch(ctx context.Context, cfg config.Config, client *httpclient.Client,
 		return 2
 	}
 	if o.healthAddr != "" && !o.once {
-		host, _, err := net.SplitHostPort(o.healthAddr)
-		if ip := net.ParseIP(host); err != nil || ip == nil || !ip.IsLoopback() {
+		if !isLoopbackAddress(o.healthAddr) {
 			report(errOut, "Health address must be a loopback IP and port.")
 			return 2
 		}
+	}
+	var metrics *telemetry.Metrics
+	if o.metrics {
+		metrics = telemetry.New()
+		client.Metrics = metrics
 	}
 	clients, err := services.New(cfg, client)
 	if err != nil {
@@ -86,6 +96,10 @@ func runWatch(ctx context.Context, cfg config.Config, client *httpclient.Client,
 			})
 		},
 		Store: state, Notifiers: notifiers, Redact: cfg.Redactor(), Log: errOut, Interval: interval,
+		TelemetryError: func() error { return tracing.Error(ctx) },
+	}
+	if metrics != nil {
+		runner.Metrics = metrics
 	}
 	if o.once {
 		if err := runner.RunOnce(ctx); err != nil {
@@ -95,29 +109,52 @@ func runWatch(ctx context.Context, cfg config.Config, client *httpclient.Client,
 		return 0
 	}
 
+	watchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	healthErrors := make(chan error, 1)
 	if o.healthAddr != "" {
 		listener, err := net.Listen("tcp", o.healthAddr)
 		if err != nil {
 			report(errOut, "Could not start health endpoint:", err)
 			return 1
 		}
-		server := &http.Server{Handler: http.HandlerFunc(runner.Health), ReadHeaderTimeout: 5 * time.Second}
-		go func() {
-			if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				report(errOut, "Health endpoint error:", err)
-			}
-		}()
+		var handler http.Handler = http.HandlerFunc(runner.Health)
+		if metrics != nil {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/healthz", runner.Health)
+			mux.Handle("/metrics", metrics.Handler())
+			handler = mux
+		}
+		server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
+		go serveHealth(server, listener, cancel, healthErrors)
 		defer func() { _ = server.Close() }()
 		report(out, fmt.Sprintf("Health endpoint: http://%s/healthz", listener.Addr()))
+		if metrics != nil {
+			report(out, fmt.Sprintf("Metrics endpoint: http://%s/metrics", listener.Addr()))
+		}
+
 	}
 	alerts := "off (add --notify to enable)"
 	if ntfy != nil {
 		alerts = "on"
 	}
 	report(out, fmt.Sprintf("Watching every %s; stall threshold %s; ntfy %s. Press Ctrl+C to stop.", interval, o.stallAfter, alerts))
-	if err := runner.Loop(ctx); err != nil {
+	if err := runner.Loop(watchCtx); err != nil {
 		report(errOut, "Watch error:", err)
 		return 1
 	}
+	select {
+	case err := <-healthErrors:
+		report(errOut, "Health endpoint error:", err)
+		return 1
+	default:
+	}
 	return 0
+}
+
+func serveHealth(server *http.Server, listener net.Listener, cancel context.CancelFunc, failures chan<- error) {
+	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		failures <- err
+		cancel()
+	}
 }

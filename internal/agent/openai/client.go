@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/tmeazell1/marmalade/internal/agent"
 	"github.com/tmeazell1/marmalade/internal/config"
+	"github.com/tmeazell1/marmalade/internal/obs"
+	"github.com/tmeazell1/marmalade/internal/tracing"
 )
 
 const endpoint = "https://api.openai.com/v1/chat/completions"
@@ -32,10 +35,14 @@ type Usage struct {
 }
 
 type Client struct {
-	key    config.Secret
-	model  string
-	http   *http.Client
-	budget Budget
+	key     config.Secret
+	model   string
+	http    *http.Client
+	budget  Budget
+	Logger  *slog.Logger
+	Metrics interface {
+		ObserveModel(outcome string, duration time.Duration, input, output int, hasUsage bool)
+	}
 }
 
 func New(key config.Secret, model string, budget Budget, client *http.Client) (*Client, error) {
@@ -69,9 +76,53 @@ type message struct {
 	ToolCalls  []call  `json:"tool_calls,omitempty"`
 }
 
-func (c *Client) Complete(ctx context.Context, input agent.Request) (agent.Message, error) {
+func (c *Client) Complete(ctx context.Context, input agent.Request) (responseMessage agent.Message, resultErr error) {
 	if input.MaxOutputTokens < 1 || input.MaxOutputTokens > 4096 || len(input.Messages) == 0 || len(input.Tools) == 0 {
 		return agent.Message{}, fmt.Errorf("invalid model request")
+	}
+	ctx, requestID, err := obs.Ensure(ctx, obs.Model)
+	if err != nil {
+		return agent.Message{}, err
+	}
+	if !obs.ValidID(requestID) {
+		return agent.Message{}, fmt.Errorf("invalid model request correlation ID")
+	}
+	ctx, modelSpan := tracing.Start(ctx, tracing.Model)
+	started := time.Now()
+	outcome := "invalid_request"
+	var reported *Usage
+	defer func() {
+		tracing.Finish(modelSpan, outcome)
+		if err := tracing.Error(ctx); err != nil {
+			responseMessage, resultErr = agent.Message{}, err
+		}
+		duration := time.Since(started)
+		if c.Metrics != nil {
+			input, output := 0, 0
+			if reported != nil {
+				input, output = reported.InputTokens, reported.OutputTokens
+			}
+			c.Metrics.ObserveModel(outcome, duration, input, output, reported != nil)
+		}
+		if c.Logger == nil {
+			return
+		}
+		level := slog.LevelInfo
+		if outcome != "success" {
+			level = slog.LevelWarn
+		}
+		attrs := []slog.Attr{
+			slog.String("request_id", requestID),
+			slog.String("outcome", outcome),
+			slog.Int64("duration_ms", duration.Milliseconds()),
+		}
+		if reported != nil {
+			attrs = append(attrs, slog.Int("input_tokens", reported.InputTokens), slog.Int("output_tokens", reported.OutputTokens))
+		}
+		c.Logger.LogAttrs(ctx, level, "model_request", attrs...)
+	}()
+	if err := tracing.Error(ctx); err != nil {
+		return agent.Message{}, err
 	}
 	messages := make([]message, 0, len(input.Messages))
 	for _, m := range input.Messages {
@@ -102,6 +153,7 @@ func (c *Client) Complete(ctx context.Context, input agent.Request) (agent.Messa
 	if err != nil || len(payload) > 256*1024 {
 		return agent.Message{}, fmt.Errorf("invalid or oversized model request")
 	}
+	outcome = "budget_denied"
 	reservation, err := c.budget.Reserve(ctx, c.model, len(payload), input.MaxOutputTokens)
 	if err != nil {
 		return agent.Message{}, fmt.Errorf("budget authorization failed: %w", err)
@@ -109,6 +161,7 @@ func (c *Client) Complete(ctx context.Context, input agent.Request) (agent.Messa
 	if reservation == nil {
 		return agent.Message{}, fmt.Errorf("budget authorization returned no reservation")
 	}
+	outcome = "request_failed"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return agent.Message{}, fmt.Errorf("could not create model request")
@@ -121,8 +174,10 @@ func (c *Client) Complete(ctx context.Context, input agent.Request) (agent.Messa
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
+		outcome = "http_error"
 		return agent.Message{}, fmt.Errorf("model returned HTTP %d", resp.StatusCode)
 	}
+	outcome = "invalid_response"
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20+1))
 	if err != nil || len(body) > 1<<20 {
 		return agent.Message{}, fmt.Errorf("invalid model response size")
@@ -141,9 +196,12 @@ func (c *Client) Complete(ctx context.Context, input agent.Request) (agent.Messa
 		return agent.Message{}, fmt.Errorf("invalid model response or usage")
 	}
 	usage := Usage{InputTokens: *response.Usage.PromptTokens, OutputTokens: *response.Usage.CompletionTokens}
+	reported = &usage
+	outcome = "settlement_failed"
 	if err := reservation.Settle(ctx, usage); err != nil {
 		return agent.Message{}, fmt.Errorf("budget settlement failed: %w", err)
 	}
+	outcome = "invalid_response"
 	if len(response.Choices) != 1 || (response.Choices[0].FinishReason != "stop" && response.Choices[0].FinishReason != "tool_calls") {
 		return agent.Message{}, fmt.Errorf("model response was incomplete or invalid")
 	}
@@ -161,5 +219,6 @@ func (c *Client) Complete(ctx context.Context, input agent.Request) (agent.Messa
 	if (response.Choices[0].FinishReason == "tool_calls") != (len(result.ToolCalls) > 0) {
 		return agent.Message{}, fmt.Errorf("inconsistent model response")
 	}
+	outcome = "success"
 	return result, nil
 }

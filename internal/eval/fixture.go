@@ -50,6 +50,10 @@ func newFixtureServer(fixture map[string]Response) (*fixtureServer, error) {
 			http.NotFound(w, r)
 			return
 		}
+		if response.timeout {
+			<-r.Context().Done()
+			return
+		}
 		if response.status == 0 {
 			response.status = http.StatusOK
 		}
@@ -71,12 +75,19 @@ func newFixtureServer(fixture map[string]Response) (*fixtureServer, error) {
 }
 
 type rendered struct {
-	status int
-	body   []byte
-	echo   bool
+	status  int
+	body    []byte
+	echo    bool
+	timeout bool
 }
 
 func render(r Response) (rendered, error) {
+	if r.Timeout {
+		if r.Status != 0 || len(r.Body) != 0 || r.Text != "" || r.Repeat != 0 || r.EchoStart {
+			return rendered{}, fmt.Errorf("timeout cannot have a response")
+		}
+		return rendered{timeout: true}, nil
+	}
 	if r.Text != "" {
 		return rendered{status: r.Status, body: []byte(r.Text)}, nil
 	}

@@ -16,35 +16,54 @@ type Step []string
 // database at the previous version. A database from a newer release is refused
 // rather than risking silent damage after a downgrade.
 func Apply(ctx context.Context, db *sql.DB, steps []Step) error {
-	var current int
-	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&current); err != nil {
-		return fmt.Errorf("could not read schema version: %w", err)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("could not obtain migration connection: %w", err)
 	}
-	if current < 0 || current > len(steps) {
-		return fmt.Errorf("database schema version %d is newer than this release supports (%d)", current, len(steps))
-	}
-	for version := current; version < len(steps); version++ {
-		if err := applyStep(ctx, db, version+1, steps[version]); err != nil {
-			return fmt.Errorf("schema upgrade to version %d failed: %w", version+1, err)
+	defer func() { _ = conn.Close() }()
+	for {
+		done, err := applyStep(ctx, conn, steps)
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
 		}
 	}
-	return nil
 }
 
-func applyStep(ctx context.Context, db *sql.DB, version int, step Step) error {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
+func applyStep(ctx context.Context, conn *sql.Conn, steps []Step) (bool, error) {
+	// Acquire the write lock before reading the version so another process
+	// cannot apply the same step based on a stale schema version.
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return false, fmt.Errorf("could not lock schema for upgrade: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
-	for _, statement := range step {
-		if _, err := tx.ExecContext(ctx, statement); err != nil {
-			return err
+	defer func() { _, _ = conn.ExecContext(context.Background(), `ROLLBACK`) }()
+	var current int
+	if err := conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&current); err != nil {
+		return false, fmt.Errorf("could not read schema version: %w", err)
+	}
+	if current < 0 || current > len(steps) {
+		return false, fmt.Errorf("database schema version %d is newer than this release supports (%d)", current, len(steps))
+	}
+	if current == len(steps) {
+		if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+			return false, fmt.Errorf("could not finish schema check: %w", err)
+		}
+		return true, nil
+	}
+	version := current + 1
+	for _, statement := range steps[current] {
+		if _, err := conn.ExecContext(ctx, statement); err != nil {
+			return false, fmt.Errorf("schema upgrade to version %d failed: %w", version, err)
 		}
 	}
 	// PRAGMA does not accept bound parameters; version is an int we control.
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, version)); err != nil {
-		return err
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, version)); err != nil {
+		return false, fmt.Errorf("schema upgrade to version %d failed: %w", version, err)
 	}
-	return tx.Commit()
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return false, fmt.Errorf("schema upgrade to version %d failed: %w", version, err)
+	}
+	return false, nil
 }

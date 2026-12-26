@@ -2,13 +2,16 @@ package openai
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/tmeazell1/marmalade/internal/agent"
+	"github.com/tmeazell1/marmalade/internal/obs"
 	"github.com/tmeazell1/marmalade/internal/tools"
 )
 
@@ -17,14 +20,16 @@ type transportFunc func(*http.Request) (*http.Response, error)
 func (f transportFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 type fakeBudget struct {
-	err      error
-	reserved int
-	settled  int
-	usage    Usage
+	err       error
+	reserved  int
+	settled   int
+	usage     Usage
+	requestID string
 }
 
-func (b *fakeBudget) Reserve(_ context.Context, model string, requestBytes, maxOutputTokens int) (Reservation, error) {
+func (b *fakeBudget) Reserve(ctx context.Context, model string, requestBytes, maxOutputTokens int) (Reservation, error) {
 	b.reserved++
+	b.requestID = obs.ID(ctx, obs.Model)
 	if model != "fake-model" || requestBytes < 1 || maxOutputTokens != 100 {
 		return nil, errors.New("incorrect reservation")
 	}
@@ -90,6 +95,52 @@ func TestBudgetFailurePreventsNetworkCalls(t *testing.T) {
 	}
 	if _, err := New("fake-key", "fake-model", nil, nil); err == nil {
 		t.Fatal("missing budget was accepted")
+	}
+}
+
+func TestModelRequestLogsAreCorrelatedAndExcludePrivateData(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, outcome string
+		status              int
+		wantUsage           bool
+	}{
+		{"success", `{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"private-answer"}}],"usage":{"prompt_tokens":12,"completion_tokens":8}}`, "success", 200, true},
+		{"provider failure", `{"error":"fake-key private-title /private-path"}`, "http_error", 401, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			budget := &fakeBudget{}
+			client, err := New("fake-key", "fake-model", budget, &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var logs strings.Builder
+			client.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+			input := request()
+			input.Messages[0].Content = "private-prompt /private-path"
+			ctx := obs.With(context.Background(), obs.Model, "0123456789abcdef")
+			_, err = client.Complete(ctx, input)
+			if (err == nil) != (tc.outcome == "success") {
+				t.Fatalf("unexpected result: %v", err)
+			}
+			for _, secret := range []string{"fake-key", "private-title", "private-prompt", "private-answer", "/private-path", tc.body} {
+				if strings.Contains(logs.String(), secret) {
+					t.Fatalf("model log contained %q", secret)
+				}
+			}
+			var entry map[string]any
+			if err := json.Unmarshal([]byte(logs.String()), &entry); err != nil {
+				t.Fatal(err)
+			}
+			if budget.requestID != "0123456789abcdef" || entry["request_id"] != budget.requestID || entry["outcome"] != tc.outcome {
+				t.Fatalf("incorrect correlation or outcome: budget=%q log=%v", budget.requestID, entry)
+			}
+			_, hasUsage := entry["input_tokens"]
+			if hasUsage != tc.wantUsage {
+				t.Fatalf("incorrect usage fields: %v", entry)
+			}
+		})
 	}
 }
 

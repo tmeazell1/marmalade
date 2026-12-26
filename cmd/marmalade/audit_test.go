@@ -8,12 +8,23 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/tmeazell1/marmalade/internal/config"
+	"github.com/tmeazell1/marmalade/internal/httpclient"
 )
 
 // TestAuditAndWatchOnce runs both commands against one synthetic stack with a Sonarr series missing from Jellyfin.
 func TestAuditAndWatchOnce(t *testing.T) {
+	var failStatus atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failStatus.Load() && r.URL.Path == "/api/v3/system/status" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+
 		body := `[]`
 		switch path := r.URL.Path; {
 		case path == "/api/v2/auth/login":
@@ -74,8 +85,32 @@ func TestAuditAndWatchOnce(t *testing.T) {
 		}
 	}
 
+	failStatus.Store(true)
+	out.Reset()
+	errOut.Reset()
+	if code := runIO(context.Background(), []string{"watch", "--once", "--state-db", state}, strings.NewReader(""), &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "monitor checks incomplete") {
+		t.Fatalf("incomplete watch reported success: code=%d error=%q", code, errOut.String())
+	}
+
 	errOut.Reset()
 	if code := runIO(context.Background(), []string{"watch", "--notify", "--state-db", state}, strings.NewReader(""), &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "NTFY_TOPIC") {
 		t.Fatalf("watch --notify without a topic: code=%d err=%q", code, errOut.String())
+	}
+}
+
+func TestWatchMetricsRequireLoopbackAndLongRunningWatcher(t *testing.T) {
+	for _, args := range [][]string{
+		{"--metrics", "--once"},
+		{"--metrics", "--health-addr", ""},
+		{"--metrics", "--health-addr", "0.0.0.0:8788"},
+	} {
+		var out, errOut strings.Builder
+		options, ok := parseOptions("watch", args, &errOut)
+		if !ok {
+			t.Fatalf("parse %v: %s", args, errOut.String())
+		}
+		if code := runWatch(context.Background(), config.Config{WatchInterval: time.Minute}, httpclient.New(nil), options, &out, &errOut); code != 2 {
+			t.Errorf("%v: code %d, error %s", args, code, errOut.String())
+		}
 	}
 }

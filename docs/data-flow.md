@@ -23,29 +23,55 @@ rely on your Windows profile permissions). Never place these files in the reposi
 
 | File | Contents | Retention |
 | --- | --- | --- |
-| `budget.sqlite` | One row per model request: UTC month, model, reserved or settled estimate, provider-reported token counts, settlement source, timestamps | Kept indefinitely: it is the spending record |
+| `budget.sqlite` | One row per model request: random request ID, UTC month, model, reserved or settled estimate, provider-reported token counts, settlement source, timestamps | Kept indefinitely: it is the spending record |
 | `state.sqlite` (+ `-wal`, `-shm`) | Open and resolved findings (titles, details), watch runs (run ID, status, error summaries), stall-detection samples, saved chat questions, answers and tool summaries | Resolved findings and runs 30 days, samples 7 days, chat `MARMALADE_HISTORY_DAYS` (default 30; `0` saves nothing and deletes saved history) |
 
 Findings and chat history can contain media titles and paths. Configured
 secrets are redacted before saving; other private text is not detected.
 
-Not stored: API keys, passwords, the OpenAI key, `MARMALADE_WEB_PASSWORD`
-(sessions are in memory only), raw tool results, or prompts sent to OpenAI.
+The application does not intentionally store API keys, passwords, the OpenAI
+key, `MARMALADE_WEB_PASSWORD` (sessions are in memory only), or raw tool
+results. It does store chat questions and answers when history is enabled;
+these are also included in model prompts. Redaction only covers configured
+secret values and cannot guarantee removal of other sensitive text.
 
 ## What is logged
 
-Logs go to the terminal (stderr) only. They contain service names, request
-methods and status codes, run IDs, check failure summaries (secrets redacted),
-and notification or budget errors. They never contain request URLs, headers,
-credentials, prompts, model output, or raw service responses.
+Diagnostic logs go to the terminal (stderr). Service-request events are JSON
+with allowlisted service and method names, outcome, status, attempt, and
+duration. Model-request JSON events include a random request ID, outcome,
+duration, and provider token counts when available. Tool-call JSON events contain
+a fixed tool name, outcome, duration, and random turn/tool IDs. These events omit
+prompts, answers, tool arguments, and provider response bodies. Other diagnostic messages remain plain text. These messages contain
+run IDs, check failure summaries (configured
+secrets redacted), and notification or budget errors. Request logging omits
+URLs, headers, and response bodies, but error summaries are not yet restricted
+to a privacy-safe allowlist. Command output and console notifications can
+contain media titles, paths, questions, and answers. Treat terminal output as
+private.
 
-Correlation IDs (run, turn, model request, tool call) are random and
-identify no person or media. They appear in logs, in saved run records, and
-in the tool summaries chat shows; they are not metric labels.
+Correlation IDs (run, turn, model request, tool call) are intended to identify
+no person or media. Run IDs appear in watch logs and saved runs; turn and tool
+IDs appear in tool summaries. Model request IDs appear in model logs and new
+budget reservations; older reservations have no ID.
+
+Opt-in watch and chat metrics use separate loopback-only, unauthenticated
+listeners. They expose aggregate run, service, tool, model-token, estimated
+ledger-charge, finding, and notification measurements with fixed labels, not
+item names, paths, URLs, credentials, or IDs. They are process-local and
+disabled by default; see [operations.md](operations.md).
+
+Opt-in `--trace` writes local OpenTelemetry span events to stderr; it has no
+remote exporter. Spans contain only random trace/span IDs, time and duration,
+and bounded command, service, tool, and outcome attributes. Span IDs are not
+the existing run/turn/model/tool log correlation IDs. Other stderr output is
+not restricted to this span allowlist, so protect any captured log file.
 
 ## Controls
 
 - Stop sending data to OpenAI: do not run `chat`, `serve`, or `eval --live`.
 - Stop notifications: omit `--notify`.
+- Stop metrics: omit `--metrics` from `watch` and `--metrics-addr` from `serve`.
+- Stop traces: omit `--trace`.
 - Stop saving chat: set `MARMALADE_HISTORY_DAYS=0` (also deletes saved history).
 - Delete everything local: stop Marmalade, then see [operations.md](operations.md).

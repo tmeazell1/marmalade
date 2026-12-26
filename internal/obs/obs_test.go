@@ -13,16 +13,40 @@ import (
 )
 
 func TestIDsAreScopedAndInherited(t *testing.T) {
-	ctx, run := Ensure(context.Background(), Run)
-	again, same := Ensure(ctx, Run)
+	ctx, run, err := Ensure(context.Background(), Run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, same, err := Ensure(ctx, Run)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if run == "" || len(run) != 16 || same != run || ID(again, Run) != run || ID(ctx, Turn) != "" {
 		t.Fatalf("run IDs: %q %q", run, same)
 	}
-	first, second := NewID(), NewID()
+	first, err := NewID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := NewID()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if first == second {
 		t.Fatal("IDs repeat")
 	}
 }
+
+func TestIDGenerationFailsExplicitly(t *testing.T) {
+	id, err := newID(failingReader{})
+	if err == nil || id != "" {
+		t.Fatalf("random failure returned ID %q and error %v", id, err)
+	}
+}
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, errors.New("random source unavailable") }
 
 func TestClassifyUsesErrorTypes(t *testing.T) {
 	wrapped := fmt.Errorf("check failed: %w", &httpclient.StatusError{Code: 501})
