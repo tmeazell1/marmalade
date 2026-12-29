@@ -3,6 +3,7 @@ package eval
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/tmeazell1/marmalade/internal/agent/openai"
 )
@@ -15,6 +16,27 @@ type CountingBudget struct {
 	mu                     sync.Mutex
 	requests               int
 	inputTokens, outTokens int64
+}
+
+// ModelOutcomes counts provider-request failures without storing provider data.
+type ModelOutcomes struct {
+	mu       sync.Mutex
+	failures int
+}
+
+func (m *ModelOutcomes) ObserveModel(outcome string, _ time.Duration, _, _ int, _ bool) {
+	switch outcome {
+	case "request_failed", "http_error", "invalid_response":
+		m.mu.Lock()
+		m.failures++
+		m.mu.Unlock()
+	}
+}
+
+func (m *ModelOutcomes) ProviderFailures() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.failures
 }
 
 func (b *CountingBudget) Reserve(ctx context.Context, model string, requestBytes, maxOutputTokens int) (openai.Reservation, error) {

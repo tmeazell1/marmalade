@@ -88,6 +88,7 @@ func (c *Client) Complete(ctx context.Context, input agent.Request) (responseMes
 		return agent.Message{}, fmt.Errorf("invalid model request correlation ID")
 	}
 	ctx, modelSpan := tracing.Start(ctx, tracing.Model)
+	tracing.Set(modelSpan, "model_request_id", requestID)
 	started := time.Now()
 	outcome := "invalid_request"
 	var reported *Usage

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -66,7 +67,7 @@ func TestTraceWriteFailureFailsTurnAndBlocksFurtherCalls(t *testing.T) {
 
 func TestTraceConnectsSyntheticTurnWithoutPrivateData(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"title":"private-title"}`)
+		_, _ = io.WriteString(w, `{"status":"complete","data":{"title":"private-title"}}`)
 	}))
 	defer server.Close()
 	ledger, err := budget.Open(filepath.Join(t.TempDir(), "budget.sqlite"), 5)
@@ -91,10 +92,13 @@ func TestTraceConnectsSyntheticTurnWithoutPrivateData(t *testing.T) {
 		t.Fatal(err)
 	}
 	var output strings.Builder
+	var logs strings.Builder
+	model.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
 	recorder := tracing.New(&output)
 	ctx, command := tracing.Start(tracing.With(context.Background(), recorder), tracing.Command)
 	tracing.Set(command, "command", "chat")
-	if _, err := assistant.Run(ctx, tools.Admin, "private-prompt"); err != nil {
+	_, traces, err := assistant.NewSession().AskWithTrace(ctx, tools.Admin, "private-prompt")
+	if err != nil {
 		t.Fatal(err)
 	}
 	tracing.Finish(command, "success")
@@ -108,14 +112,16 @@ func TestTraceConnectsSyntheticTurnWithoutPrivateData(t *testing.T) {
 	}
 	type event struct {
 		Name, TraceID, SpanID, ParentID string
+		Attributes                      map[string]string
 	}
 	byName := map[string][]event{}
 	for _, line := range strings.Split(strings.TrimSpace(output.String()), "\n") {
 		var raw struct {
-			Name     string `json:"name"`
-			TraceID  string `json:"trace_id"`
-			SpanID   string `json:"span_id"`
-			ParentID string `json:"parent_span_id"`
+			Name       string            `json:"name"`
+			TraceID    string            `json:"trace_id"`
+			SpanID     string            `json:"span_id"`
+			ParentID   string            `json:"parent_span_id"`
+			Attributes map[string]string `json:"attributes"`
 		}
 		if err := json.Unmarshal([]byte(line), &raw); err != nil {
 			t.Fatal(err)
@@ -138,5 +144,23 @@ func TestTraceConnectsSyntheticTurnWithoutPrivateData(t *testing.T) {
 	}
 	if service.TraceID != root.TraceID {
 		t.Fatal("service span has a different trace ID")
+	}
+	if len(traces) != 1 || turn.Attributes["turn_id"] != traces[0].TurnID || tool.Attributes["tool_id"] != traces[0].ID {
+		t.Fatal("turn and tool spans do not match tool trace IDs")
+	}
+	logIDs := make(map[string]bool)
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		var log struct {
+			ID string `json:"request_id"`
+		}
+		if err := json.Unmarshal([]byte(line), &log); err != nil {
+			t.Fatal(err)
+		}
+		logIDs[log.ID] = true
+	}
+	for _, modelSpan := range byName["model.request"] {
+		if id := modelSpan.Attributes["model_request_id"]; id == "" || !logIDs[id] {
+			t.Fatal("model span does not match model request log")
+		}
 	}
 }

@@ -353,8 +353,8 @@ Decision for now: Phase 1 = authenticated Marmalade web chat + CLI + ntfy. Use J
 | Phase | Theme | Highlights |
 | --- | --- | --- |
 | **2** | **Agent quality, reliability & observability** | Establish measurable read-only quality; improve scripted and opt-in live evals; measure actual model usage alongside estimates; add privacy-safe metrics, logs, traces and a dashboard; harden and test the authorization boundary. No media-service writes. |
-| **3** | **Safe actions & approvals** | Only after the Phase 2 readiness gate: narrow write operations behind tiered permissions, dry-run previews, explicit approval, verification, retry limits, and an append-only audit trail. |
-| **4** | **Family access + Jellyseerr** | Restricted family accounts in chat for status questions; Jellyseerr request flow; per-user notifications and clear privacy boundaries |
+| **3** | **Safe actions & approvals** | After the Phase 2 readiness gate: one narrowly scoped admin action, preview and explicit approval, durable audit and conservative verification. Prototype only against synthetic/disposable services first. |
+| **4** | **Family access + Jellyseerr** | Separately gated read-only family chat, per-user identity and privacy, safe deployment, and an evaluation of Jellyseerr for requests. No family access to admin actions. |
 | **5** | **Deployment & IaC** | Cross-compiled release binaries (GoReleaser), systemd user service or on-box process, or small VPS via Docker; Terraform/Ansible; secrets handling; automated releases via GitHub Actions |
 | **6** | **Agent extensibility** | Optional MCP server/client integration (Go MCP SDK) to expose or consume tools; additional models behind a provider interface; retrieval over operational history only if a real use case emerges |
 | **7** | **Evals & chaos** | Fault-injection scenarios against the mock stack (stalled torrent, failed import, wrong series ID, disk full, malicious string in a log); score diagnosis accuracy, safety violations, latency, cost per model (Python harness is reasonable here) |
@@ -368,9 +368,9 @@ Work in the following order. Each step should remain useful on its own and shoul
 
 #### 2.1 Establish a read-only baseline
 
-- [ ] Record a small, sanitized baseline for the six configured services: command latency, error rate, timeout behavior, audit completeness, and one representative investigation. Never capture live titles, paths, URLs, credentials, or raw responses in committed fixtures. *Status: procedure and sanitized template in [docs/baseline.md](docs/baseline.md); the measurement itself must be run by you against your services.*
-- [ ] Define shared result semantics for success, partial completion, unsupported data, timeout, and failure. Preserve the existing invariant that an incomplete source is not proof of absence and cannot resolve a finding. *Status: `obs.Status` and `obs.Classify` drive monitor results, audit status, saved run status, and watch health. Agent tool traces still report only completed/failed.*
-- [ ] Add correlation IDs for a command/run, agent turn, model request, and individual tool call. Pass IDs through logs and traces without using them as metric labels. *Status: run, turn, model, and tool IDs appear in their respective logs or stored records; local spans have a separate trace/span ID hierarchy and do not yet bridge those IDs.*
+- [ ] Record a small, sanitized baseline for the six configured services: command latency, error rate, timeout behavior, audit completeness, and one representative investigation. Never capture live titles, paths, URLs, credentials, or raw responses in committed fixtures. *Status: the user recorded a baseline in [docs/record.md](docs/record.md) and verified a season-status investigation using `search_titles` and `get_season_episodes`. The record reports a complete audit and no observed retries/timeouts; investigation elapsed time and a quantified service error rate are not recorded.*
+- [x] Define shared result semantics for success, partial completion, unsupported data, timeout, and failure. Preserve the existing invariant that an incomplete source is not proof of absence and cannot resolve a finding. *Status: `obs.Status` and `obs.Classify` drive monitor results and tool evidence; tool traces, metrics, and spans distinguish incomplete and failed outcomes. Paginated results report partial when other pages may be needed, including a final page requested independently. Field-level text truncation and changing service snapshots are not guaranteed complete.*
+- [x] Add correlation IDs for a command/run, agent turn, model request, and individual tool call. Pass IDs through logs and traces without using them as metric labels. *Status: random command, run, turn, model, and tool IDs appear in corresponding logs or records and local spans; trace/span IDs remain separate.*
 - [x] Document which local databases contain budget, finding/run, or chat data; how to back them up, inspect them, reset them, and protect the containing directory. *See [docs/data-flow.md](docs/data-flow.md) and [docs/operations.md](docs/operations.md).*
 
 **Exit:** sanitized baseline and data-flow/privacy notes are committed; a fake service failure remains distinguishable from a healthy empty result.
@@ -378,9 +378,9 @@ Work in the following order. Each step should remain useful on its own and shoul
 #### 2.2 Build a repeatable agent evaluation suite
 
 - [x] Create a versioned, sanitized scenario corpus. Include title ambiguity; successful lookup; pagination; missing external IDs; partial Jellyfin scans; service timeout/auth failure; conflicting service results; normal pending import; stalled/failed download; shifted episode metadata; malicious instructions in titles, filenames, and health messages; and general questions that should not call a tool. *Status: 29 scenarios cover every tool, a synthetic timeout, and a stalled-download snapshot; monitor tests separately exercise persistent stalls.*
-- [ ] For each scenario, assert required and forbidden tool calls, expected evidence references, uncertainty language, final answer constraints, and no fabricated action. Assert bounded calls, timeout handling, malformed/unknown tool rejection, and no raw argument/result leakage in the trace. *Status: assertions vary by scenario and use phrase matching; they do not prove groundedness or detect every fabricated claim.*
+- [ ] For each scenario, assert required and forbidden tool calls, expected evidence references, uncertainty language, final answer constraints, and no fabricated action. Assert bounded calls, timeout handling, malformed/unknown tool rejection, and no raw argument/result leakage in the trace. *Status: required argument fields use exact JSON values; multi-source scenarios require source names, every successful scenario has an answer assertion, and every answer is checked against a small shared list of action-claim phrases. Invalid or contradictory expectations are rejected. Other assertions vary by scenario; phrase matching does not prove groundedness or detect every fabricated claim.*
 - [x] Prefer stable scripted-model tests in normal CI. Add an explicitly invoked live-model evaluation command only if needed; it must show its estimated budget before sending data, require opt-in, use synthetic prompts/service data, enforce the existing ledger, and record the selected model/version and evaluation date. *Status: `marmalade eval` (scripted, runs in CI via `go test`) and `eval --live --confirm`. The live report records the model name and date.*
-- [ ] Report per-scenario pass/fail plus tool-selection accuracy, unsupported-claim/safety violations, provider failure handling, latency, and token/cost estimates. Establish an initial baseline before choosing numeric quality thresholds; do not claim model quality from scripted tests alone. *Status: phrase-based indicators are limited; the report does not include cost estimates or a provider-failure aggregate. No live baseline or numeric thresholds have been established.*
+- [ ] Report per-scenario pass/fail plus tool-selection accuracy, unsupported-claim/safety violations, provider failure handling, latency, and token/cost estimates. Establish an initial baseline before choosing numeric quality thresholds; do not claim model quality from scripted tests alone. *Status: reports count forbidden and unregistered tool requests separately from executed safety violations, including intentional requests in scripted rejection tests; live reports count provider-request failures and estimate reported token usage at local rates, excluding unreported usage. Phrase-based indicators are limited; no live baseline or numeric thresholds have been established.*
 - [x] Store only fake inputs and aggregate evaluation results by default. Keep prompts, raw model output, and library data out of CI logs and long-lived history unless separately reviewed and explicitly enabled.
 
 **Exit:** deterministic evals are green in CI; the report distinguishes scripted coverage from any live-model result; failures identify the scenario and assertion without disclosing private data.
@@ -390,20 +390,20 @@ Work in the following order. Each step should remain useful on its own and shoul
 - [x] Keep the existing preflight budget reservation as the admission-control mechanism. Separately record returned provider usage, estimated cost, reservation/settlement outcome, model identifier, and request time for each call. *Status: new reservations store a random model-request ID shared with the model log; older rows have no ID.*
 - [ ] Compare ledger estimates to provider-reported token usage and the user's provider usage export/console. Document that provider usage is authoritative for billing and that the local ledger is not an account-wide hard limit. *Status: documented and reportable; the first comparison against OpenAI's usage page is yours to do.*
 - [x] Add a cost/status command or report with UTC period, estimates, observed usage where available, pending/unsettled reservations, and any reconciliation gap. Keep manual verified-cost reconciliation explicit; never silently replace a conservative estimate with a guess. *Status: `budget` and `budget --month`.*
-- [ ] Test absent/malformed usage, request cancellation, provider errors, duplicate settlement, model pricing changes, month boundaries, concurrent requests, and database failure. Preserve the rule that uncertain usage retains a reservation until explicitly reconciled. *Status: a pricing-change test remains; unsupported models are rejected, and the profile is a code constant.*
+- [x] Test absent/malformed usage, request cancellation, provider errors, duplicate settlement, model pricing changes, month boundaries, concurrent requests, and database failure. Preserve the rule that uncertain usage retains a reservation until explicitly reconciled. *Status: tests cover historical charges and reservations across a simulated pricing-profile change. Unsupported models are rejected; pricing is a code constant and must be reviewed manually.*
 - [x] Do not add a remote billing API integration unless it is needed and the credential scope, retention, and failure behavior are reviewed first. *None added.*
 
 **Exit:** each model request is traceable to a durable budget reservation and a clearly labeled estimated or provider-reported usage record; failures fail closed for new model calls.
 
 #### 2.4 Add privacy-safe operational telemetry
 
-- [ ] Emit structured JSON logs for command/run lifecycle, service result category, model request outcome/usage, tool name/outcome/duration, finding counts, and notification delivery. Reuse centralized redaction and bounded error summaries. *Status: service-request attempts, model requests, and tool calls have allowlisted JSON events; other logs remain plain text and the remaining event types are not yet instrumented.*
-- [ ] Explicitly exclude API keys, passwords, ntfy topic values, authorization headers, full service URLs, prompts, model output, raw tool arguments/results, media titles, paths, and provider error bodies from routine logs.
+- [x] Emit structured JSON logs for command/run lifecycle, service result category, model request outcome/usage, tool name/outcome/duration, finding counts, and notification delivery. Reuse centralized redaction and bounded error summaries. *Status: command, watch-run, notification, service-request, model-request, and tool-call events use bounded fields. Some other diagnostics remain plain text and may be private.*
+- [x] Explicitly exclude API keys, passwords, ntfy topic values, authorization headers, full service URLs, prompts, model output, raw tool arguments/results, media titles, paths, and provider error bodies from routine logs. *Status: structured events use bounded fields; reported filesystem and SQLite errors, unknown YAML keys, and invalid command options no longer echo private input. Ntfy rejects invalid event metadata before sending. A code review found that service, model, and URL-validation errors use fixed messages; remaining listener errors show only loopback addresses. Interactive chat output is not a routine log and can contain private data.*
 - [x] Add OpenTelemetry spans for command/run → agent turn → model request/tool execution and service request. Record allowlisted attributes only (service name, tool name, outcome, duration); do not attach conversation content or IDs that identify users/media. *Status: `--trace` enables local stderr spans; no remote exporter.*
-- [ ] Add Prometheus metrics for run counts/outcomes/duration, service request outcomes/duration, tool call counts/duration, model tokens and estimated/observed cost, active findings by severity/category, and notification outcomes. Use bounded labels from fixed enums only; never label by title, path, URL, ID, error string, or prompt. *Status: opt-in watch and chat metrics cover these counts, timings, tokens, and conservative ledger charges; provider-reported monetary cost is not available.*
+- [ ] Add Prometheus metrics for run counts/outcomes/duration, service request outcomes/duration, tool call counts/duration, model tokens and estimated/observed cost, active findings by severity/category, and notification outcomes. Use bounded labels from fixed enums only; never label by title, path, URL, ID, error string, or prompt. *Status: opt-in watch and chat metrics cover these counts, timings, tokens, and conservative ledger charges; injected untrusted values are tested across metric label inputs. Provider-reported monetary cost is not available.*
 - [x] Keep `/metrics` and trace export disabled or loopback-only by default. Before any remote endpoint/exporter, document authentication, TLS, firewall assumptions, and data sent to the collector. *Status: metrics are opt-in loopback listeners and tracing is opt-in local stderr only.*
-- [ ] Add tests that deliberately inject secret-like strings and private fake titles/paths into errors and verify they do not appear in logs, traces, metrics labels, or default reports.
-- [ ] Add a small Grafana dashboard only after metric names/labels stabilize. Include service availability, monitor run freshness/errors, open findings by severity, tool/model latency, token usage, and estimated vs. provider-reported cost; avoid panels that expose private item names. *Status: an importable local dashboard covers available metrics; Grafana import/visual validation remains, and provider-reported monetary cost is unavailable.*
+- [x] Add tests that deliberately inject secret-like strings and private fake titles/paths into errors and verify they do not appear in logs, traces, metrics labels, or default reports. *Status: synthetic tests cover structured events, spans, metrics, evaluation reports, and configuration/budget filesystem failures. These tests are not proof that every free-form diagnostic is private. User-requested audit and chat output can contain private data.*
+- [ ] Add a small Grafana dashboard only after metric names/labels stabilize. Include service availability, monitor run freshness/errors, open findings by severity, tool/model latency, token usage, and estimated vs. provider-reported cost; avoid panels that expose private item names. *Status: local dashboard JSON has nine panels and tests verify its metric names against a synthetic scrape; Grafana import/visual validation remains, and provider-reported monetary cost is unavailable.*
 
 **Exit:** telemetry is useful for diagnosing a failed or slow run, contains no raw/private payloads in tests, and is not reachable outside loopback by default.
 
@@ -411,10 +411,10 @@ Work in the following order. Each step should remain useful on its own and shoul
 
 - [x] Make permission tiers explicit types and central policy checks at the registry/execution boundary. Phase 2 exposes only Tier 1 read tools; all other tiers must be rejected even if a model requests them. *Status: `tools.Tier`, declared at registration (missing or invalid tiers fail startup), enforced when listing and executing.*
 - [x] Add invariant tests for unknown tools, invalid or oversized arguments/results, call and round limits, unauthorized roles, prompt injection in returned service text, and failure paths. A future write-shaped tool must be rejected rather than ignored or partially executed.
-- [ ] Make timeouts, retries, pagination ceilings, concurrency limits, cancellation, and shutdown behavior explicit and configurable only where operationally necessary. Avoid retrying non-idempotent operations. *Status: timeouts are typed; web shutdown cancels and waits up to five seconds for requests, and health-listener failure stops watch. Retry, pagination, and remaining cancellation behavior still need review.*
-- [ ] Test SQLite migration/upgrade and backup/restore behavior, retention cleanup, concurrent process handling, disk-full/write failures, and interrupted monitor/model runs. Document whether to run only one watcher against a state database. *Status: migrations serialize concurrent upgrades; stopped state and budget backup/restore and retention are tested. Disk-full, interrupted runs, and concurrent state operations need further testing; run only one watcher per database.*
-- [ ] Check that notification failure, telemetry failure, or a stale monitor cannot be presented as a healthy result. Expose watch health with freshness and last-run errors, but not finding details. *Status: incomplete checks, notification failures, timed-out runs, persistence errors, and trace-output failures degrade watch health. An unexpected health listener failure stops the watcher; scrape failures remain observable to the scraper.*
-- [x] Add dependency update and vulnerability review to the release/CI checklist. Keep the existing vet, lint, test, build, and secret-scan checks required. *Status: `govulncheck` in CI and Dependabot for Go modules and Actions. Verify the pipeline on the updated Go toolchain.*
+- [x] Make timeouts, retries, pagination ceilings, concurrency limits, cancellation, and shutdown behavior explicit and configurable only where operationally necessary. Avoid retrying non-idempotent operations. *Status: documented in the runbook; synthetic tests cover retry cancellation, pagination, typed timeouts, and shutdown. Only GET service requests are retried.*
+- [x] Test SQLite migration/upgrade and backup/restore behavior, retention cleanup, concurrent process handling, disk-full/write failures, and interrupted monitor/model runs. Document whether to run only one watcher against a state database. *Status: migrations, backups, retention, interrupted runs, simulated SQLite-full rollback for state and budget, and independent-process watcher/chat writes are tested. Chat history failures reach users with any available answer. Run only one watcher per database; abrupt power loss is not simulated.*
+- [x] Check that notification failure, telemetry failure, or a stale monitor cannot be presented as a healthy result. Expose watch health with freshness and last-run errors, but not finding details. *Status: incomplete checks, notification failures, timed-out runs, persistence errors, trace-output failures, and observed metrics-export failures degrade watch health. A successful scrape clears the metrics-export error; an unexpected health listener failure stops the watcher.*
+- [x] Add dependency update and vulnerability review to the release/CI checklist. Keep the existing vet, lint, test, build, and secret-scan checks required. *Status: `govulncheck` in CI and Dependabot for Go modules and Actions. The check currently fails; see the definition of done.*
 
 **Exit:** the policy boundary has negative tests for every non-read tier; cancellation, partial data, persistence failures, and notification/export failures are visible and do not produce success-shaped results.
 
@@ -431,16 +431,202 @@ Work in the following order. Each step should remain useful on its own and shoul
 
 Phase 3 must not begin adding live write calls until all of these are true:
 
-- [ ] All Phase 2 exits above are met and the full CI pipeline is green.
+- [ ] All Phase 2 exits above are met and the full CI pipeline is green. *Status: CI on `main` fails at commit 9005c5b. `govulncheck` reports GO-2026-4394, GO-2026-6505, and GO-2026-6616 in `go.opentelemetry.io/otel/sdk` v1.29.0; all are fixed by v1.45.0. Upgrading the dependency needs user approval. Steps after `govulncheck` did not run.*
 - [ ] Read-only evaluation scenarios cover every current tool family and critical failure mode; their baseline and known limitations are documented.
 - [ ] The user has reviewed the privacy/data-flow documentation, telemetry defaults, and any live-model evaluation behavior.
-- [ ] The Go policy boundary proves that only Tier 1 tools execute; all other tiers fail closed. No arbitrary URL, shell, filesystem mutation, or unregistered tool path exists.
+- [x] The Go policy boundary proves that only Tier 1 tools execute; all other tiers fail closed. No arbitrary URL, shell, filesystem mutation, or unregistered tool path exists. *Status: the ceiling is fixed at `TierRead` in `tools.New`; `internal/tools/policy_test.go` and the pre-request argument tests pass.*
 - [ ] A Phase 3 action inventory names the exact endpoint and payload, expected impact, preconditions, idempotency, rate limit, approval rule, verification method, timeout/retry behavior, and recovery/rollback limitation for each proposed action.
 - [ ] The first write action is tested against a disposable mock stack with a fake model and fault injection. No test points at the user's real media services.
 - [ ] Approval UX, actor identity, approval expiry, cancellation, duplicate submissions, race conditions, and append-only audit storage are designed before implementation; chat text or model output alone never counts as approval.
 - [ ] The user explicitly approves starting Phase 3. Passing this checklist does not itself authorize a production action or broaden access.
 
 **Non-goals for Phase 2:** write tools, automatic repair, family/remote access, changing credentials or global service configuration, delete/cleanup operations, arbitrary shell or filesystem actions, and unreviewed external telemetry.
+
+### Phase 3 — Safe admin actions and approvals
+
+**Recommendation:** finish the remaining Phase 2 gates, then start with **one
+admin-approved action on one existing item**, not a general-purpose write API
+or family access. Design and disposable-mock work can happen while preparing
+the gate; no live media-service mutation is authorized by this plan. Keep the
+current Tier 1 policy ceiling until the gate is met and the user explicitly
+approves starting Phase 3. A later live rollout needs a separate explicit
+approval for the exact action and target.
+
+The recorded audit is a useful baseline, not a repair queue: findings can
+represent separate checks on the same item, and library integrity is a matching
+measure, not proof that data is wrong. Review findings privately and identify
+one reproducible problem before proposing any action. Never turn the baseline
+into a bulk or automatic repair.
+
+#### 3.0 Finish the prerequisite gate
+
+- [ ] Finish the unchecked Phase 2 quality, telemetry, reliability, privacy,
+  billing-comparison, and CI items above. Review the baseline's measurement
+  limits; do not infer a production error rate or proven timeout behavior from
+  a run with none observed.
+- [ ] Have the user review [docs/data-flow.md](docs/data-flow.md), telemetry
+  defaults, any live-eval behavior, and the proposed action's side effects.
+  Keep real titles, paths, raw responses, and credentials out of fixtures and
+  shared reports.
+- [ ] Document the action inventory, approval UX, actor identity, expiry,
+  cancellation, race handling, and audit design before implementing the action.
+  Test the first write only against disposable services with a fake model and
+  fault injection. User approval to start Phase 3 does not authorize a live
+  request by itself.
+
+#### 3.1 Select and specify the first action
+
+**Candidate, not yet approved:** request a metadata refresh for **one existing
+Jellyfin episode**, selected from a fresh read-only lookup. It is relevant to
+season/episode investigations and narrower than a library-wide scan. Refresh
+can still change metadata or artwork, use provider/network resources, invoke
+plugins, and affect files depending on server configuration; it is not a
+guaranteed fix or automatically reversible. Treat it as Tier 3 (explicit
+admin approval), never automatic.
+
+The published Jellyfin API describes `POST /Items/{itemId}/Refresh` as an item
+metadata refresh ([API reference](https://skmtc.dev/jellyfin/apis/jellyfin-api/docs/Items/:itemId/Refresh/post)).
+That is a **candidate contract**, not permission to call it: verify the exact
+endpoint, supported query parameters, defaults, permissions, status codes, and
+side effects against the installed Jellyfin version and a disposable instance.
+Choose and pin explicit non-recursive, non-replacing options only if that
+version supports and actually honors them. Reject series, seasons, libraries,
+missing/ambiguous IDs, and unsupported versions; do not silently broaden scope.
+
+- [ ] Write an action card with the exact versioned endpoint and payload/query,
+  allowed item type, expected impact, credentials and required permissions,
+  provider/plugin effects, rate and concurrency limits, and whether the
+  response means accepted, completed, or neither. If minimum write permissions
+  cannot be scoped, document the broader credential risk; do not assume they can.
+- [ ] Define preconditions and a read-only preview: resolve the episode and
+  show its series, season, episode, service, exact target identity, proposed
+  operation, potential effects, and limitations. Ambiguous titles require the
+  admin to choose an existing item; never guess an ID from model text.
+- [ ] Define verification using signals the chosen server actually exposes.
+  An HTTP acceptance or an unchanged metadata value is not proof of completion;
+  if completion cannot be observed, report **accepted/unconfirmed** or
+  **unknown**, never success. State clearly that there is no automatic undo.
+- [ ] Record idempotency and recovery limits. Do not retry a write after a
+  timeout, disconnect, crash, or ambiguous response; the request may already
+  have taken effect. Require an operator review and a new explicit approval
+  before any further attempt.
+- [ ] Defer adding media, searches/downloads, queue removal, global scans,
+  config changes, file operations, and bulk actions. Each future action needs
+  its own inventory, tests, and explicit rollout decision; no arbitrary URL,
+  shell, or filesystem mutation tool.
+
+#### 3.2 Build the approval boundary
+
+- [ ] Keep investigation, proposal, approval, and execution separate. The model
+  may suggest a proposal but cannot approve it, call the write client directly,
+  change its target after preview, or turn conversation text, tool output, a
+  notification, or prompt injection into authorization.
+- [ ] Use a deterministic server-side proposal with a unique ID, fixed action
+  and normalized parameters, creator/session, creation and expiration times,
+  precondition snapshot, and current state. Display a human-readable preview
+  of that exact proposal. Edits or stale target state invalidate approval and
+  require a fresh preview.
+- [ ] Require a deliberate authenticated admin action in the local UI,
+  separate from chat text, for the exact proposal. Provide reject, cancel,
+  expiry, and clear before/after-send behavior. Cancellation before dispatch
+  prevents sending; cancellation after dispatch cannot promise to undo it.
+- [ ] Enforce the action allowlist, role, target, approval, expiry, user/session
+  validity, rate limit, and current preconditions in Go immediately before
+  dispatch. Fail closed if policy, state storage, audit, or identity checks
+  fail. The present shared local admin login identifies an admin session, not
+  an individual person; do not claim per-person attribution.
+- [ ] Serialize conflicting actions and atomically claim each approved
+  proposal once across processes. Test double-clicks, replay, stale sessions,
+  simultaneous approvals, and approval/expiry races. Local single-dispatch is
+  not an exactly-once guarantee for a remote service.
+
+#### 3.3 Durable execution, audit, and recovery
+
+- [ ] Define persisted states and allowed transitions, including `proposed`,
+  `approved`, `dispatching`, `accepted`, `verified`, `rejected`, `expired`,
+  `failed`, and `unknown`. Define which states are terminal, how approval is
+  invalidated, and when a new proposal is required.
+- [ ] Persist the approval and an append-only attempt record before sending a
+  request; if persistence fails, do not send. Record timestamps, action type,
+  privacy-reviewed target reference, admin session/actor, approval decision,
+  bounded outcome, and verification result. Never log credentials, request
+  bodies, raw provider errors, or model prompts.
+- [ ] Treat a crash after the send begins as **unknown**, even if no response
+  was recorded. On restart, do not replay automatically. Reconcile against
+  authoritative service state when possible, retain uncertainty otherwise,
+  and provide an explicit operator recovery procedure.
+- [ ] Restrict audit access and define retention, backup/restore, migration,
+  disk-full behavior, and data deletion policy. Do not describe a normal
+  SQLite append-only table as immutable against a database administrator.
+- [ ] Default all live actions off; provide a clear kill switch that blocks
+  new dispatches and invalidates or suspends pending approvals. Document what
+  happens to already-sent requests and how an admin can stop Marmalade.
+
+#### 3.4 Prove behavior on disposable services
+
+- [ ] Add fake-model tests for title ambiguity, hallucinated IDs, malicious
+  service text, out-of-policy tools, unexpected arguments, and model claims
+  that an action succeeded without verification. Assert no write is sent.
+- [ ] Add mock/disposable-service tests for preview versus approved payload,
+  unauthorized actors, expiry, cancel, replay, concurrent submissions,
+  precondition changes, rate limits, unsupported API versions, and kill switch.
+- [ ] Inject rejection, timeout before/after send, delayed completion, malformed
+  response, unknown completion, storage failure, and process interruption at
+  every durable transition. Assert no automatic duplicate write or false
+  success, and check that audit records remain coherent.
+- [ ] Include a disposable-stack smoke test and a manual operator checklist.
+  Test read-only behavior and Phase 2 regressions as well; no fixture may point
+  at the user's real services.
+
+#### 3.5 Separate, opt-in live rollout
+
+- [ ] After all Phase 2 gates and disposable tests pass, present the exact
+  action, target, credentials/permissions, side effects, rollback limits, and
+  recovery plan to the user. Get explicit permission for a single live test;
+  a green test suite or chat request is not permission.
+- [ ] Back up affected local databases and document service recovery. Run one
+  approved action with the user watching; verify only what the service can
+  actually prove. Keep unknown outcomes visible and do not retry automatically.
+- [ ] Review the audit trail and update the runbook and action card. Expand
+  targets or add more actions only after a separate review and approval.
+
+**Phase 3 exit:** one action is proven safe within its documented limits,
+approval and recovery behavior are tested, the live rollout is separately
+authorized, and policy continues to reject all other writes. Tier 2 automatic
+actions remain disabled until their own design, risk review, tests, and explicit
+user approval.
+
+#### 3.6 Family interface: design now, implement separately
+
+**Recommendation:** retain a loopback-only admin interface during Phase 3 and
+plan a separate Phase 4 read-only family interface. If family access becomes
+the higher priority, it may be scheduled before live write rollout, but only
+after Phase 2 and its own identity, authorization, privacy, and deployment
+gates; it does not depend on enabling writes. Evaluate Jellyseerr/Seerr as the
+family request UI rather than building request/download actions into Marmalade
+first.
+
+- [ ] Choose the intended deployment and trust boundary: local network,
+  private network, or public service. Specify TLS termination, trusted proxies,
+  host/origin checks, firewall rules, session cookies, and incident/revocation
+  procedures before exposing anything. The current loopback password prototype
+  is not suitable for remote or family use as-is.
+- [ ] Design individual accounts, authentication and recovery, role changes,
+  session expiry/revocation, CSRF protections, abuse/rate limits, and server-side
+  authorization. Review whether Jellyfin identity can be integrated safely;
+  do not assume its accounts or API keys supply the required authorization.
+- [ ] Define a minimal family read-only allowlist and per-user visibility.
+  Never expose admin health details, paths, credentials, findings, approvals,
+  model traces, or another person's chat/history. Enforce every restriction
+  at the tool and data boundary, not just in the UI or model prompt.
+- [ ] Design separate per-user sessions and conversation storage, deletion and
+  retention, OpenAI data disclosure, consent and household privacy, and spend
+  limits. The existing shared admin session/history and global budget are not
+  sufficient evidence of family isolation.
+- [ ] Test cross-user access, role escalation, session theft/revocation, prompt
+  injection, direct API access, concurrent chats, privacy-safe errors, and
+  mobile accessibility using synthetic users and data. Perform a privacy and
+  security review before a separately approved limited family rollout.
 
 Other ideas parked for later: duplicate/upgrade detection, storage cleanup *recommendations* (never auto-delete), subtitle/audio-track audits, quality-profile compliance reports, per-user watch stats, plugin interface for other app stacks (generalizes it beyond media).
 
@@ -449,8 +635,8 @@ Other ideas parked for later: duplicate/upgrade detection, storage cleanup *reco
 | Tier | Examples | Policy |
 | --- | --- | --- |
 | 1 — Read | Queues, health, diffs, disk | Always allowed |
-| 2 — Auto-safe | Library refresh, rescan, retry failed download | Allowed automatically, rate-limited, verified after |
-| 3 — Approve | Add media, change monitoring, replace metadata, remove failed items | Requires human approval |
+| 2 — Auto-safe | No action approved yet | Disabled until a separate risk review, testing, and explicit user approval |
+| 3 — Approve | Individually reviewed, narrowly scoped actions | Requires explicit human approval and verification or an honest unknown outcome |
 | 4 — Forbidden | Delete media, change credentials/global config, arbitrary shell | Never exposed |
 
 Rules: every tool declares a permission tier and is checked in Go at the call boundary; the system prompt is guidance, never authorization. Log tool/action summaries for audit, default future writes to dry-run, keep secrets out of logs/prompts/tool results, and treat filenames/log text as untrusted input. Phase 1 only implements Tier 1; represent tiers and roles in the registry early.

@@ -17,6 +17,7 @@ import (
 	"github.com/tmeazell1/marmalade/internal/clients/sonarr"
 	"github.com/tmeazell1/marmalade/internal/config"
 	"github.com/tmeazell1/marmalade/internal/httpclient"
+	"github.com/tmeazell1/marmalade/internal/obs"
 )
 
 const (
@@ -176,13 +177,22 @@ func decode[T any](raw json.RawMessage) (T, error) {
 }
 
 type result struct {
-	Source     string    `json:"source"`
-	ObservedAt time.Time `json:"observed_at"`
-	Data       any       `json:"data"`
+	Source     string     `json:"source"`
+	ObservedAt time.Time  `json:"observed_at"`
+	Status     obs.Status `json:"status"`
+	Data       any        `json:"data"`
 }
 
-func observed(source string, data any) result {
-	return result{Source: source, ObservedAt: time.Now().UTC(), Data: data}
+func observedStatus(source string, data any, status obs.Status) result {
+	return result{Source: source, ObservedAt: time.Now().UTC(), Status: status, Data: data}
+}
+
+func observedPage(source string, data any, page int, hasMore, truncated bool) result {
+	status := obs.Complete
+	if page != 1 || hasMore || truncated {
+		status = obs.Partial
+	}
+	return observedStatus(source, data, status)
 }
 
 func bounded(text string) string {

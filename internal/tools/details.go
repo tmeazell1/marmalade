@@ -44,12 +44,13 @@ func (r *Registry) indexerStatus(ctx context.Context, raw json.RawMessage) (any,
 		}
 		items = append(items, item)
 	}
-	return observed("prowlarr", struct {
+	hasMore := start+len(items) < len(indexers)
+	return observedPage("prowlarr", struct {
 		Page    int       `json:"page"`
 		Total   int       `json:"total"`
 		HasMore bool      `json:"has_more"`
 		Items   []indexer `json:"items"`
-	}{args.Page, len(indexers), start+len(items) < len(indexers), items}), nil
+	}{args.Page, len(indexers), hasMore, items}, args.Page, hasMore, false), nil
 }
 
 func (r *Registry) seriesEpisodes(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -78,13 +79,14 @@ func (r *Registry) seriesEpisodes(ctx context.Context, raw json.RawMessage) (any
 		e := episodes[i]
 		items = append(items, episode{e.ID, e.SeasonNumber, e.EpisodeNumber, r.text(e.Title), e.HasFile, e.Monitored})
 	}
-	return observed("sonarr", struct {
+	hasMore := start+len(items) < len(episodes)
+	return observedPage("sonarr", struct {
 		SeriesID int       `json:"series_id"`
 		Page     int       `json:"page"`
 		Total    int       `json:"total"`
 		HasMore  bool      `json:"has_more"`
 		Items    []episode `json:"items"`
-	}{args.SeriesID, args.Page, len(episodes), start+len(items) < len(episodes), items}), nil
+	}{args.SeriesID, args.Page, len(episodes), hasMore, items}, args.Page, hasMore, false), nil
 }
 
 func (r *Registry) jellyfinEpisodes(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -116,11 +118,12 @@ func (r *Registry) jellyfinEpisodes(ctx context.Context, raw json.RawMessage) (a
 		}
 		items = append(items, episode{r.text(item.ID), item.SeasonNumber, item.EpisodeNumber, r.text(item.Name)})
 	}
-	return observed("jellyfin", struct {
+	hasMore := start+len(items) < data.TotalRecordCount
+	return observedPage("jellyfin", struct {
 		SeriesID string    `json:"series_id"`
 		Page     int       `json:"page"`
 		Total    int       `json:"total"`
 		HasMore  bool      `json:"has_more"`
 		Items    []episode `json:"items"`
-	}{r.text(args.SeriesID), args.Page, data.TotalRecordCount, start+len(items) < data.TotalRecordCount, items}), nil
+	}{r.text(args.SeriesID), args.Page, data.TotalRecordCount, hasMore, items}, args.Page, hasMore, false), nil
 }

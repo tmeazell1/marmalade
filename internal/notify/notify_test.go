@@ -47,3 +47,39 @@ func TestNtfyRejectsUnsafeTopics(t *testing.T) {
 		}
 	}
 }
+
+func TestNtfyRejectsUntrustedEventMetadataBeforeSending(t *testing.T) {
+	requests := 0
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	client := httpclient.New(nil)
+	client.HTTP = server.Client()
+	n, err := NewNtfy(server.URL+"/test-topic", client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := store.Event{Kind: store.New, Finding: finding.Finding{Scope: "disk", Source: "sonarr", Severity: finding.Warning}}
+	for _, field := range []string{"kind", "severity", "source"} {
+		t.Run(field, func(t *testing.T) {
+			event := valid
+			switch field {
+			case "kind":
+				event.Kind = store.EventKind("private-title-fake-secret")
+			case "severity":
+				event.Finding.Severity = finding.Severity("private-title-fake-secret")
+			case "source":
+				event.Finding.Source = "private-title-fake-secret /private-path"
+			}
+			err := n.Notify(context.Background(), []store.Event{valid, event})
+			if err == nil || !strings.Contains(err.Error(), "invalid") {
+				t.Fatal("invalid notification metadata was not rejected")
+			}
+			if strings.Contains(err.Error(), "private") || requests != 0 {
+				t.Fatal("invalid metadata was leaked or sent")
+			}
+		})
+	}
+}

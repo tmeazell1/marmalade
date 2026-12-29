@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -160,6 +161,11 @@ func (r *Recorder) ForceFlush(context.Context) error { return r.Err() }
 
 func safeAttribute(key, value string) (string, bool) {
 	switch key {
+	case "command_id", "run_id", "turn_id", "tool_id", "model_request_id":
+		if len(value) == 16 && strings.Trim(value, "0123456789abcdef") == "" {
+			return value, true
+		}
+		return "", false
 	case "command":
 		switch value {
 		case "check", "audit", "watch", "chat", "serve", "budget", "eval":

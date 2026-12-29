@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
+	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -23,14 +26,59 @@ type auditReport struct {
 	GeneratedAt time.Time `json:"generated_at"`
 	// Status is Complete only when every check finished; findings from a
 	// partial run say nothing about the checks that did not finish.
-	Status    obs.Status           `json:"status"`
-	Integrity *reconcile.Integrity `json:"integrity"`
-	Findings  []finding.Finding    `json:"findings"`
-	Errors    []string             `json:"errors"`
+	Status                 obs.Status           `json:"status"`
+	Integrity              *reconcile.Integrity `json:"integrity"`
+	Findings               []finding.Finding    `json:"findings"`
+	Errors                 []string             `json:"errors"`
+	FindingCount           int                  `json:"finding_count"`
+	IncompleteCheckReports int                  `json:"incomplete_check_reports"`
+	RetriedServices        []string             `json:"retried_services"`
+	TimedOutServices       []string             `json:"timed_out_services"`
+}
+
+type auditAttempts struct {
+	mu       sync.Mutex
+	retried  map[string]bool
+	timedOut map[string]bool
+}
+
+func (a *auditAttempts) ObserveAttempt(service, outcome string, attempt int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if attempt > 1 {
+		a.retried[service] = true
+	}
+	if outcome == "timeout" {
+		a.timedOut[service] = true
+	}
+}
+
+func (a *auditAttempts) ObserveTimeout(service string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.timedOut[service] = true
+}
+
+func (a *auditAttempts) services() (retried, timedOut []string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	retried, timedOut = []string{}, []string{}
+	for service := range a.retried {
+		retried = append(retried, service)
+	}
+	for service := range a.timedOut {
+		timedOut = append(timedOut, service)
+	}
+	sort.Strings(retried)
+	sort.Strings(timedOut)
+	return retried, timedOut
 }
 
 func runAudit(ctx context.Context, cfg config.Config, client *httpclient.Client, o options, out, errOut io.Writer) int {
-	clients, err := services.New(cfg, client)
+	attempts := &auditAttempts{retried: make(map[string]bool), timedOut: make(map[string]bool)}
+	auditClient := *client
+	auditClient.Observer = attempts
+	clients, err := services.New(cfg, &auditClient)
 	if err != nil {
 		report(errOut, "Configuration error:", err)
 		return 1
@@ -48,6 +96,9 @@ func runAudit(ctx context.Context, cfg config.Config, client *httpclient.Client,
 	}
 	result := auditReport{GeneratedAt: now, Status: status, Integrity: library.Integrity,
 		Findings: append(checks.Findings, library.Findings...), Errors: append(checks.Errors, errs...)}
+	result.FindingCount = len(result.Findings)
+	result.IncompleteCheckReports = len(result.Errors)
+	result.RetriedServices, result.TimedOutServices = attempts.services()
 	for i := range result.Findings {
 		result.Findings[i].FirstSeen, result.Findings[i].LastSeen = now, now
 	}
@@ -112,6 +163,24 @@ func writeAudit(out io.Writer, r auditReport) error {
 	}
 	if _, err := fmt.Fprintf(out, "Audit status: %s\n", r.Status); err != nil {
 		return err
+	}
+	if _, err := fmt.Fprintf(out, "Findings: %d\nIncomplete check reports: %d\n", r.FindingCount, r.IncompleteCheckReports); err != nil {
+		return err
+	}
+	for _, entry := range []struct {
+		label    string
+		services []string
+	}{
+		{"Services retried", r.RetriedServices},
+		{"Services with timeouts", r.TimedOutServices},
+	} {
+		value := "none observed"
+		if len(entry.services) > 0 {
+			value = strings.Join(entry.services, ", ")
+		}
+		if _, err := fmt.Fprintf(out, "%s: %s\n", entry.label, value); err != nil {
+			return err
+		}
 	}
 	if len(r.Errors) > 0 {
 		if _, err := fmt.Fprintln(out, "Incomplete checks (absence of findings does not mean these are healthy):"); err != nil {

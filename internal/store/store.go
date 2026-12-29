@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/tmeazell1/marmalade/internal/dbmigrate"
@@ -80,7 +81,13 @@ func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, fmt.Errorf("could not create state directory: %w", err)
 	}
-	db, err := sql.Open("sqlite", path)
+	// Acquire the write lock before reading findings inside a write transaction.
+	name, query, hasQuery := strings.Cut(path, "?")
+	dsn := name + "?_txlock=immediate"
+	if hasQuery {
+		dsn += "&" + query
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("could not open state database: %w", err)
 	}

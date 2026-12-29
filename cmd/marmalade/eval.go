@@ -53,8 +53,12 @@ func runEval(ctx context.Context, cfg config.Config, o options, out, errOut io.W
 		}
 		maxRequests := count * (eval.Limits.MaxToolRounds + 1)
 		perRequest := budget.MaxReservationUSD(eval.Limits.MaxOutputTokens)
-		report(out, fmt.Sprintf("Live evaluation: %d scenario(s) with %s. Only synthetic prompts and fixture data are sent to OpenAI.", count, model))
-		report(out, fmt.Sprintf("Worst case %d model requests, each reserving up to $%.3f against your monthly budget; actual cost is usually far lower.", maxRequests, perRequest))
+		preflight := out
+		if o.jsonOutput {
+			preflight = errOut
+		}
+		report(preflight, fmt.Sprintf("Live evaluation: %d scenario(s) with %s. Only synthetic prompts and fixture data are sent to OpenAI.", count, model))
+		report(preflight, fmt.Sprintf("Worst case %d model requests, each reserving up to $%.3f against your monthly budget; actual cost is usually far lower.", maxRequests, perRequest))
 		if !o.confirm {
 			report(errOut, "Add --confirm to run it.")
 			return 2
@@ -81,8 +85,18 @@ func runEval(ctx context.Context, cfg config.Config, o options, out, errOut io.W
 			return 1
 		}
 		client.Logger = slog.New(slog.NewJSONHandler(errOut, nil))
+		outcomes := &eval.ModelOutcomes{}
+		client.Metrics = outcomes
 		result, err = eval.RunAll(ctx, corpus, "live", model, func(eval.Scenario) agent.Model { return client }, o.scenario)
-		_, result.InputTokens, result.OutputTokens = counting.Totals()
+		requests, input, output := counting.Totals()
+		failures := outcomes.ProviderFailures()
+		estimate, estimateErr := budget.EstimateReportedUsageUSD(input, output)
+		if estimateErr != nil {
+			report(errOut, "Evaluation usage error:", estimateErr)
+			return 1
+		}
+		result.InputTokens, result.OutputTokens = input, output
+		result.UsageRequests, result.ProviderFailures, result.EstimatedUsageUSD = &requests, &failures, &estimate
 	}
 	if err != nil {
 		report(errOut, "Evaluation error:", err)

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/tmeazell1/marmalade/internal/obs"
 )
 
 type libraryItem struct {
@@ -68,8 +70,9 @@ func (r *Registry) compareLibrary(ctx context.Context, raw json.RawMessage) (any
 		if err != nil {
 			return nil, err
 		}
-		if page.StartIndex != scanned {
-			return nil, fmt.Errorf("unexpected Jellyfin page offset")
+		if page.StartIndex != scanned || page.TotalRecordCount < 0 || len(page.Items) > batchSize ||
+			(len(page.Items) > 0 && scanned+len(page.Items) > page.TotalRecordCount) {
+			return nil, fmt.Errorf("invalid Jellyfin comparison pagination")
 		}
 		total = page.TotalRecordCount
 		for _, item := range page.Items {
@@ -105,7 +108,11 @@ func (r *Registry) compareLibrary(ctx context.Context, raw json.RawMessage) (any
 			break
 		}
 	}
-	return observed(source+"+jellyfin", struct {
+	status := obs.Complete
+	if !complete || missingID > 0 || arrMatches > len(arrItems) || matches > len(jellyItems) {
+		status = obs.Partial
+	}
+	return observedStatus(source+"+jellyfin", struct {
 		MediaType       string        `json:"media_type"`
 		ExternalID      int           `json:"external_id"`
 		ArrMatches      int           `json:"arr_matches"`
@@ -119,5 +126,5 @@ func (r *Registry) compareLibrary(ctx context.Context, raw json.RawMessage) (any
 	}{
 		args.MediaType, args.ExternalID, arrMatches, arrItems,
 		matches, jellyItems, scanned, total, missingID, complete,
-	}), nil
+	}, status), nil
 }

@@ -33,8 +33,13 @@ func isTimeout(err error) bool {
 }
 
 type Client struct {
-	HTTP    *http.Client
-	Logger  *slog.Logger
+	HTTP   *http.Client
+	Logger *slog.Logger
+	// Observer receives bounded service names for attempts and request timeouts.
+	Observer interface {
+		ObserveAttempt(service, outcome string, attempt int)
+		ObserveTimeout(service string)
+	}
 	Metrics interface {
 		ObserveService(service, outcome string, duration time.Duration)
 	}
@@ -61,6 +66,7 @@ func (c *Client) Do(req *http.Request, service string) ([]byte, error) {
 
 // DoLimit behaves like Do, with an explicit maximum response size.
 func (c *Client) DoLimit(req *http.Request, service string, limit int64) (result []byte, resultErr error) {
+	service = safeService(service)
 	ctx, span := tracing.Start(req.Context(), tracing.Service)
 	tracing.Set(span, "service", service)
 	defer func() {
@@ -68,6 +74,9 @@ func (c *Client) DoLimit(req *http.Request, service string, limit int64) (result
 		var timeout *TimeoutError
 		if errors.As(resultErr, &timeout) {
 			outcome = "timeout"
+			if c.Observer != nil {
+				c.Observer.ObserveTimeout(service)
+			}
 		} else if resultErr != nil {
 			outcome = "failed"
 		}
@@ -129,6 +138,9 @@ func (c *Client) DoLimit(req *http.Request, service string, limit int64) (result
 		case int64(len(body)) > limit:
 			outcome = "oversized"
 		}
+		if readErr != nil && outcome != "timeout" && (isTimeout(readErr) || isTimeout(req.Context().Err())) && c.Observer != nil {
+			c.Observer.ObserveTimeout(service)
+		}
 		c.logAttempt(req.Context(), service, req.Method, outcome, resp.StatusCode, attempt+1, time.Since(started))
 		if resp.StatusCode >= 500 && attempt < attempts-1 {
 			continue
@@ -151,16 +163,14 @@ func (c *Client) DoLimit(req *http.Request, service string, limit int64) (result
 }
 
 func (c *Client) logAttempt(ctx context.Context, service, method, outcome string, status, attempt int, elapsed time.Duration) {
+	if c.Observer != nil {
+		c.Observer.ObserveAttempt(service, outcome, attempt)
+	}
 	if c.Metrics != nil {
 		c.Metrics.ObserveService(service, outcome, elapsed)
 	}
 	if c.Logger == nil {
 		return
-	}
-	switch service {
-	case "Sonarr", "Radarr", "Prowlarr", "Jellyfin", "SABnzbd", "qBittorrent", "ntfy":
-	default:
-		service = "other"
 	}
 	switch method {
 	case http.MethodGet, http.MethodPost:
@@ -174,6 +184,15 @@ func (c *Client) logAttempt(ctx context.Context, service, method, outcome string
 	c.Logger.Log(ctx, level, "service_request",
 		"service", service, "method", method, "outcome", outcome,
 		"http_status", status, "attempt", attempt, "duration_ms", elapsed.Milliseconds())
+}
+
+func safeService(service string) string {
+	switch service {
+	case "Sonarr", "Radarr", "Prowlarr", "Jellyfin", "SABnzbd", "qBittorrent", "ntfy":
+		return service
+	default:
+		return "other"
+	}
 }
 
 func NewRequest(ctx context.Context, method, rawURL string, body io.Reader) (*http.Request, error) {

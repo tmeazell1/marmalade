@@ -32,6 +32,15 @@ func MaxReservationUSD(maxOutputTokens int) float64 {
 	return float64(maxInputTokens*inputNanoPerToken+int64(maxOutputTokens)*outputNanoPerToken) / 1e9
 }
 
+// EstimateReportedUsageUSD applies the current conservative rates to reported
+// token counts. It is not a provider invoice or a durable ledger charge.
+func EstimateReportedUsageUSD(input, output int64) (float64, error) {
+	if input < 0 || output < 0 {
+		return 0, fmt.Errorf("invalid token usage")
+	}
+	return (float64(input)*float64(inputNanoPerToken) + float64(output)*float64(outputNanoPerToken)) / 1e9, nil
+}
+
 type Ledger struct {
 	db       *sql.DB
 	maxNanos int64

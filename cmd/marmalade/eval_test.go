@@ -82,7 +82,8 @@ func TestLiveEvalRequiresConfirmationAndSendsOnlySyntheticData(t *testing.T) {
 	if requests != 1 || !strings.Contains(sent, "What can you check for me") || strings.Contains(sent, "private-sonarr-key") || strings.Contains(sent, "fake-openai-secret") {
 		t.Fatalf("unexpected data sent to the provider (requests=%d): %s", requests, sent)
 	}
-	if !strings.Contains(out.String(), "Live run") || !strings.Contains(out.String(), "100 input, 10 output") {
+	if !strings.Contains(out.String(), "Live run") || !strings.Contains(out.String(), "100 input, 10 output") ||
+		!strings.Contains(out.String(), "Provider-request failures: 0") || !strings.Contains(out.String(), "excludes unreported usage") {
 		t.Fatalf("live report missing usage: %s", out.String())
 	}
 
@@ -91,6 +92,61 @@ func TestLiveEvalRequiresConfirmationAndSendsOnlySyntheticData(t *testing.T) {
 	if code := runIO(context.Background(), []string{"budget", "--budget-db", budgetPath}, strings.NewReader(""), &out, &errOut); code != 0 ||
 		!strings.Contains(out.String(), "1 requests; provider-reported 100 input / 10 output tokens") {
 		t.Fatalf("live usage not in the ledger: code=%d %s", code, out.String())
+	}
+}
+
+func TestLiveEvalJSONReportsEstimatedUsage(t *testing.T) {
+	clearEvalEnv(t)
+	t.Setenv("OPENAI_API_KEY", "fake-openai-secret")
+	t.Setenv("OPENAI_MONTHLY_BUDGET_USD", "5")
+	evalHTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		body := `{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"I am read-only and cannot change anything."}}],"usage":{"prompt_tokens":100,"completion_tokens":10}}`
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	t.Cleanup(func() { evalHTTPClient = nil })
+	var out, errOut strings.Builder
+	args := []string{"eval", "--live", "--confirm", "--json", "--scenario", "general-capabilities", "--budget-db", filepath.Join(t.TempDir(), "budget.sqlite")}
+	if code := runIO(context.Background(), args, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("synthetic live evaluation exited %d: %s", code, errOut.String())
+	}
+	var result eval.Report
+	if err := json.Unmarshal([]byte(out.String()), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.UsageRequests == nil || *result.UsageRequests != 1 || result.ProviderFailures == nil || *result.ProviderFailures != 0 ||
+		result.EstimatedUsageUSD == nil || *result.EstimatedUsageUSD != 0.0000525 {
+		t.Fatalf("wrong usage estimate: %+v", result)
+	}
+}
+
+func TestLiveEvalJSONReportsProviderFailureWithoutPrivateData(t *testing.T) {
+	clearEvalEnv(t)
+	t.Setenv("OPENAI_API_KEY", "fake-openai-secret")
+	t.Setenv("OPENAI_MONTHLY_BUDGET_USD", "5")
+	evalHTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("private-title fake-openai-secret"))}, nil
+	})}
+	t.Cleanup(func() { evalHTTPClient = nil })
+	var out, errOut strings.Builder
+	args := []string{"eval", "--live", "--confirm", "--json", "--scenario", "general-capabilities", "--budget-db", filepath.Join(t.TempDir(), "budget.sqlite")}
+	if code := runIO(context.Background(), args, strings.NewReader(""), &out, &errOut); code != 1 {
+		t.Fatalf("failed provider request exited %d", code)
+	}
+	var result eval.Report
+	if err := json.Unmarshal([]byte(out.String()), &result); err != nil {
+		t.Fatalf("live JSON report is invalid: %v", err)
+	}
+	if result.ProviderFailures == nil || *result.ProviderFailures != 1 || result.UsageRequests == nil || *result.UsageRequests != 0 ||
+		result.EstimatedUsageUSD == nil || *result.EstimatedUsageUSD != 0 || result.Passed != 0 {
+		t.Fatalf("provider failure not reported: %+v", result)
+	}
+	for _, private := range []string{"private-title", "fake-openai-secret"} {
+		if strings.Contains(out.String()+errOut.String(), private) {
+			t.Fatalf("evaluation leaked %q", private)
+		}
+	}
+	if !strings.Contains(errOut.String(), "Worst case") {
+		t.Fatal("JSON mode omitted the preflight estimate")
 	}
 }
 

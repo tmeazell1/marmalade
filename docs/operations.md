@@ -28,13 +28,36 @@ Commands assume PowerShell in the repository root with your environment loaded
 A finding is only ever marked resolved by a completed check. A failed or
 truncated check leaves it open.
 
+Chat tool results use the same outcome vocabulary. The terminal and web tool
+traces show **completed** for `complete`, or **partial**, **unsupported**,
+**timeout**, or **failed**. A completed tool describes the evidence returned,
+not the health of the service. Missing or invalid result statuses fail the
+tool call rather than being reported as completed.
+
+For paginated tools, a single result is partial if more pages exist or if it
+is not page 1; a final page alone does not establish that earlier pages were
+read. Title search also reports each source's outcome: one failed source
+makes the combined result partial, while failures of both sources report the
+most severe outcome. Library comparisons are partial when scans, identifiers,
+or returned match lists are incomplete. These outcomes indicate collection
+coverage, not a guarantee that every bounded text field is untruncated or that
+the changing services provided a consistent snapshot. An unsupported outcome
+can include an HTTP 404, which may instead mean a requested item was missing.
+
+The audit summary counts findings and incomplete check error reports, and
+lists services with observed HTTP retries or timeouts during that run. Error
+reports can include repeated scopes and do not count checks skipped because a
+prerequisite failed. An audit can be complete and still have findings, or have
+a timeout on an attempt that later succeeds.
+
 `http://127.0.0.1:8788/healthz` (watch) returns 503 when no run has finished
 yet, the last run is more than two intervals old, no check completed, or alert
 delivery is failing. It also returns 503 for any incomplete check or failed
 run, including persistence errors or a failed opt-in trace output. A service
 outage can make a run incomplete and therefore degrade health. It includes the
 last run's ID and status but no findings. An unexpected health-listener failure
-stops the watcher with a nonzero exit.
+stops the watcher with a nonzero exit. An observed metrics-export failure also
+degrades health until a later successful scrape.
 `watch --once` exits nonzero when any check is incomplete or the run fails.
 
 ## Watch metrics
@@ -74,6 +97,14 @@ include reported usage from a request whose settlement failed. Metrics are
 process-local and reset on restart. A metric with labels has no sample until
 the corresponding event occurs; an empty scrape is possible before activity.
 
+Watch logs a bounded `watch_run` event with status, counts, and failure stage.
+Run `audit` for detailed check results; those results can contain private data.
+If logging fails after a notification was sent, delivery may be retried.
+
+If chat history cannot be saved or retained, chat displays the answer when
+available along with an error; do not assume the exchange was saved. The
+model request may already have incurred a charge.
+
 The optional [Grafana dashboard](marmalade-dashboard.json) can be imported into
 a local Grafana instance using a Prometheus data source that scrapes both
 endpoints. Its service success ratio is based on observed request attempts,
@@ -89,7 +120,9 @@ events on stderr, alongside other diagnostic logs. Tracing is disabled by
 default; there is no remote exporter. Spans contain random trace/span IDs,
 timestamps, duration, and fixed command/service/tool/outcome attributes, not
 prompts, responses, titles, paths, credentials, or request URLs. The span IDs
-are separate from the existing log and budget correlation IDs.
+are separate from the existing log and budget correlation IDs. Command, watch
+run, turn, tool, and model-request spans also carry their corresponding random
+correlation IDs where available, so they can be matched to logs or records.
 
 Treat captured diagnostic files as private: other plain-text diagnostics can
 still contain sensitive information. A trace-output failure fails the affected
@@ -128,7 +161,26 @@ go run .\cmd\marmalade eval --live --scenario general-capabilities --confirm
 
 It uses synthetic data only, goes through the normal budget ledger, and one run
 is not a quality benchmark: model answers vary. A scripted run proves the
-harness and policy, not model judgment.
+harness and policy, not model judgment. Live reports count provider-request
+failures and estimate the cost of reported usage at the local conservative
+rates. They exclude unreported usage and are not invoices or necessarily the
+settled ledger charge. With `--json`, the preflight estimate goes to stderr and
+the report goes to stdout.
+
+## Runtime limits
+
+Service requests time out after 10 seconds per attempt. GET requests retry up
+to twice after transport failures or HTTP 5xx responses, with 200 ms and 400 ms
+backoffs; other methods are not retried. Response-body read failures are not
+retried. Audit has a 10-minute deadline, and a watch run is limited by its
+configured interval. Chat model requests time out after 45 seconds; a chat
+session serializes turns and allows three tool rounds with three calls each.
+Web shutdown cancels requests and waits up to five seconds.
+
+Monitor queue/history scans stop after ten pages; chat tools return pages of at
+most 20 items, and a library comparison scans at most 500 Jellyfin items.
+Incomplete scans are not proof of absence. These limits are implementation
+defaults, not guarantees that a changing service supplied a consistent view.
 
 ## Stopping things
 
@@ -141,7 +193,8 @@ harness and policy, not model judgment.
 | Web access | Stop `serve`; it only listens on `127.0.0.1` |
 | Monitoring | Stop `watch` (Ctrl+C; state is saved after every run) |
 
-Run one `watch` per state database.
+Run one `watch` per state database. A watcher and chat can share the database;
+concurrent write transactions serialize, and storage errors are reported.
 
 ## Backup, inspect, reset
 

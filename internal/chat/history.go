@@ -55,7 +55,7 @@ func (r *Recorder) AskWithTrace(ctx context.Context, role tools.Role, text strin
 	}
 	encoded, encodeErr := json.Marshal(traces)
 	if encodeErr != nil {
-		encoded = []byte("[]")
+		return answer, traces, fmt.Errorf("could not encode chat history")
 	}
 	// A client disconnecting should not lose the exchange.
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
@@ -66,7 +66,10 @@ func (r *Recorder) AskWithTrace(ctx context.Context, role tools.Role, text strin
 		saveErr = r.store.PurgeHistory(saveCtx, now, r.days)
 	}
 	if saveErr != nil {
-		_, _ = fmt.Fprintln(r.log, "Warning:", saveErr)
+		if r.log != nil {
+			_, _ = fmt.Fprintln(r.log, "Warning: could not persist chat history.")
+		}
+		return answer, traces, fmt.Errorf("could not persist chat history; the model request may have completed")
 	}
 	return answer, traces, err
 }

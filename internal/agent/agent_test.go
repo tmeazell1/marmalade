@@ -24,7 +24,7 @@ func (r *fakeRegistry) Execute(_ context.Context, _ tools.Role, _ string, raw js
 	if string(raw) != `{"service":"sonarr"}` {
 		return nil, errors.New("invalid arguments")
 	}
-	return json.RawMessage(`{"source":"sonarr","data":{"warning":"fake issue"}}`), nil
+	return json.RawMessage(`{"source":"sonarr","status":"complete","data":{"warning":"fake issue"}}`), nil
 }
 
 func (*fakeRegistry) Redact(s string) string {

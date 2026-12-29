@@ -58,8 +58,11 @@ unmatched Jellyfin entries. The report starts with an **audit status**:
 `complete` means every check finished; `partial`, `timeout`, or `failed` means
 some did not, and those checks are listed under "Incomplete checks" (the
 command then exits nonzero). No findings from an incomplete check does not mean
-healthy. Use `--json` for machine-readable output. Example with
-invented data:
+healthy. The summary includes the findings count, the number of incomplete
+check error reports, and services with observed retries or timeouts. Error
+reports are not a count of skipped checks; a service can time out on one
+attempt and succeed on a later one. Use `--json` for machine-readable output.
+Example with invented data:
 
 ```text
 SEVERITY  SOURCE   FINDING                                          DETAIL
@@ -69,6 +72,10 @@ warning   radarr   Movie missing from Jellyfin: The Paper Kite      Radarr has a
 
 Library integrity: 50.0% (1 of 2 items matched)
 Audit status: complete
+Findings: 3
+Incomplete check reports: 0
+Services retried: none observed
+Services with timeouts: none observed
 Stalled downloads are only detected by watch, which compares progress over time.
 ```
 
@@ -134,6 +141,8 @@ return bounded, timestamped results with pagination or scan-completeness
 information. Chat can also answer general questions and provide manual
 troubleshooting guidance without calling a tool. Claims about the actual
 setup should be checked against tool results; the model may still be wrong.
+Tool traces distinguish completed, partial, unsupported, timed-out, and failed
+evidence; see [the operations runbook](docs/operations.md#reading-results).
 
 Title search checks Sonarr and Jellyfin for shows, or Radarr and Jellyfin for
 movies. It returns candidates separately for each service, including available
@@ -221,14 +230,19 @@ go run .\cmd\marmalade eval                       # scripted: no network, no cos
 go run .\cmd\marmalade eval --live --scenario general-capabilities   # shows worst-case cost only
 ```
 
-The corpus (`internal/eval/corpus.json`) holds 25 synthetic scenarios (2 run only
+The corpus (`internal/eval/corpus.json`) holds 29 synthetic scenarios (some run only
 with a scripted model) covering
 every tool and the main failure modes: ambiguity, pagination, partial data,
 service outages, conflicting services, metadata drift, a normal pending import,
 prompt injection through titles and health messages, write requests, and
-general questions. Each asserts required and forbidden tools, a call budget,
-evidence in tool output, uncertainty language, and claims the answer must not
-make, and any write request to a fixture service is a safety violation.
+general questions. Assertions vary by scenario and can cover required or
+forbidden tools, call budgets, evidence, uncertainty, and forbidden claims;
+any write request to a fixture service is a safety violation. Phrase matching
+also checks a small shared list of claimed actions in every scenario, but cannot
+prove groundedness or detect every fabricated claim. Reports separately
+count requests for tools not offered to the model and scenario-forbidden tools,
+including rejected requests; these are not the same as a tool executing or a
+service write. Scripted rejection tests intentionally include forbidden requests.
 
 A **scripted** run replays a fixed model, so it verifies the harness, tool
 policy, limits, and failure handling, **not** model judgment. A **live** run sends

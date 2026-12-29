@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/tmeazell1/marmalade/internal/obs"
 )
 
 type titleMatch struct {
@@ -23,6 +25,7 @@ type titleMatch struct {
 type searchResult struct {
 	Source  string       `json:"source"`
 	Status  string       `json:"status"`
+	Outcome obs.Status   `json:"outcome"`
 	Error   string       `json:"error,omitempty"`
 	Total   *int         `json:"total,omitempty"`
 	HasMore *bool        `json:"has_more,omitempty"`
@@ -84,7 +87,11 @@ func pageMatches(source string, matches []titleMatch, page int) searchResult {
 	}
 	end := min(start+pageSize, total)
 	hasMore := end < total
-	return searchResult{Source: source, Status: "ok", Total: &total, HasMore: &hasMore, Items: matches[start:end]}
+	outcome := obs.Complete
+	if page != 1 || hasMore {
+		outcome = obs.Partial
+	}
+	return searchResult{Source: source, Status: "ok", Outcome: outcome, Total: &total, HasMore: &hasMore, Items: matches[start:end]}
 }
 
 func (r *Registry) searchTitles(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -107,21 +114,25 @@ func (r *Registry) searchTitles(ctx context.Context, raw json.RawMessage) (any, 
 		return nil, ctx.Err()
 	}
 	if arrErr != nil {
-		arrResult = searchResult{Source: source, Status: "error", Error: r.text(arrErr.Error())}
+		arrResult = searchResult{Source: source, Status: "error", Outcome: obs.Classify(arrErr), Error: r.text(arrErr.Error())}
 	}
 	jellyResult, jellyErr := r.searchJellyfinTitles(ctx, args.MediaType, strings.TrimSpace(args.Title), args.Page)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	if jellyErr != nil {
-		jellyResult = searchResult{Source: "jellyfin", Status: "error", Error: r.text(jellyErr.Error())}
+		jellyResult = searchResult{Source: "jellyfin", Status: "error", Outcome: obs.Classify(jellyErr), Error: r.text(jellyErr.Error())}
 	}
-	return observed(source+"+jellyfin", struct {
+	status := obs.Worst(arrResult.Outcome, jellyResult.Outcome)
+	if (arrErr != nil) != (jellyErr != nil) {
+		status = obs.Partial
+	}
+	return observedStatus(source+"+jellyfin", struct {
 		MediaType string         `json:"media_type"`
 		Query     string         `json:"query"`
 		Page      int            `json:"page"`
 		Sources   []searchResult `json:"sources"`
-	}{args.MediaType, r.text(args.Title), args.Page, []searchResult{arrResult, jellyResult}}), nil
+	}{args.MediaType, r.text(args.Title), args.Page, []searchResult{arrResult, jellyResult}}, status), nil
 }
 
 func (r *Registry) searchArrTitles(ctx context.Context, mediaType, query string, page int) (searchResult, error) {
@@ -213,5 +224,9 @@ func (r *Registry) searchJellyfinTitles(ctx context.Context, mediaType, title st
 		items = append(items, titleMatch{ID: r.text(item.ID), Title: r.text(item.Name), Year: item.Year, ExternalID: externalID, Match: match})
 	}
 	hasMore := start+len(items) < data.TotalRecordCount
-	return searchResult{Source: "jellyfin", Status: "ok", Total: &data.TotalRecordCount, HasMore: &hasMore, Items: items}, nil
+	outcome := obs.Complete
+	if page != 1 || hasMore {
+		outcome = obs.Partial
+	}
+	return searchResult{Source: "jellyfin", Status: "ok", Outcome: outcome, Total: &data.TotalRecordCount, HasMore: &hasMore, Items: items}, nil
 }

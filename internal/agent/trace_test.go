@@ -3,9 +3,11 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/tmeazell1/marmalade/internal/httpclient"
 	"github.com/tmeazell1/marmalade/internal/obs"
 	"github.com/tmeazell1/marmalade/internal/tools"
 )
@@ -44,6 +46,59 @@ func TestToolTraceSurvivesToolFailure(t *testing.T) {
 func TestToolTraceOmitsUnknownSources(t *testing.T) {
 	if got := traceSource("/private/title"); got != "" {
 		t.Fatalf("unexpected private source %q", got)
+	}
+}
+
+type outcomeRegistry struct {
+	fakeRegistry
+	result json.RawMessage
+	err    error
+}
+
+func (r *outcomeRegistry) Execute(context.Context, tools.Role, string, json.RawMessage) (json.RawMessage, error) {
+	return r.result, r.err
+}
+
+func TestToolTraceClassifiesEvidenceAndFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, result, want string
+		err                error
+		fails              bool
+	}{
+		{"complete", `{"source":"sonarr","status":"complete","data":"private-title"}`, "completed", nil, false},
+		{"partial", `{"source":"sonarr","status":"partial","data":"private-title"}`, "partial", nil, false},
+		{"unsupported", `{"source":"sonarr","status":"unsupported"}`, "unsupported", nil, false},
+		{"timeout_result", `{"source":"sonarr","status":"timeout"}`, "timeout", nil, false},
+		{"failed_result", `{"source":"sonarr","status":"failed"}`, "failed", nil, false},
+		{"timeout_error", "", "timeout", &httpclient.TimeoutError{}, true},
+		{"unsupported_error", "", "unsupported", &httpclient.StatusError{Code: 501}, true},
+		{"failure_error", "", "failed", errors.New("private-error"), true},
+		{"missing_status", `{"source":"sonarr","data":"private-title"}`, "failed", nil, true},
+		{"unknown_status", `{"source":"sonarr","status":"private-title"}`, "failed", nil, true},
+		{"invalid_json", `{`, "failed", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := &fakeModel{responses: []Message{
+				toolCall("one", "get_service_health", `{"service":"sonarr"}`),
+				{Role: "assistant", Content: "Answer."},
+			}}
+			registry := &outcomeRegistry{result: json.RawMessage(tc.result), err: tc.err}
+			a, err := New(model, registry, Limits{1, 1, 200})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, traces, err := a.NewSession().AskWithTrace(context.Background(), tools.Admin, "Check")
+			if (err != nil) != tc.fails || len(traces) != 1 || traces[0].Status != tc.want {
+				t.Fatalf("unexpected outcome: traces=%+v err=%v", traces, err)
+			}
+			trace, err := json.Marshal(traces)
+			if err != nil || strings.Contains(string(trace), "private") {
+				t.Fatalf("trace exposed private data: %s %v", trace, err)
+			}
+			if !tc.fails && (len(model.requests) != 2 || model.requests[1].Messages[3].Content != tc.result) {
+				t.Fatal("model did not receive the tool evidence")
+			}
+		})
 	}
 }
 

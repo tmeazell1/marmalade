@@ -17,8 +17,10 @@ import (
 	"github.com/tmeazell1/marmalade/internal/agent"
 	"github.com/tmeazell1/marmalade/internal/agent/openai"
 	"github.com/tmeazell1/marmalade/internal/budget"
+	"github.com/tmeazell1/marmalade/internal/httpclient"
 	"github.com/tmeazell1/marmalade/internal/telemetry"
 	"github.com/tmeazell1/marmalade/internal/tools"
+	"github.com/tmeazell1/marmalade/internal/tracing"
 )
 
 type metricRegistry struct{}
@@ -102,9 +104,84 @@ func TestFailureMetricsAndLogsAreBounded(t *testing.T) {
 	}
 }
 func (metricRegistry) Execute(context.Context, tools.Role, string, json.RawMessage) (json.RawMessage, error) {
-	return json.RawMessage(`{"source":"sonarr","data":"private-title /private-path"}`), nil
+	return json.RawMessage(`{"source":"sonarr","status":"complete","data":"private-title /private-path"}`), nil
 }
 func (metricRegistry) Redact(s string) string { return s }
+
+type outcomeMetricRegistry struct {
+	metricRegistry
+	result json.RawMessage
+	err    error
+}
+
+func (r outcomeMetricRegistry) Execute(context.Context, tools.Role, string, json.RawMessage) (json.RawMessage, error) {
+	return r.result, r.err
+}
+
+type outcomeMetricModel struct{ calls int }
+
+func (m *outcomeMetricModel) Complete(context.Context, agent.Request) (agent.Message, error) {
+	m.calls++
+	if m.calls == 1 {
+		return agent.Message{Role: "assistant", ToolCalls: []agent.ToolCall{{ID: "call", Name: "get_service_health", Arguments: json.RawMessage(`{"service":"sonarr"}`)}}}, nil
+	}
+	return agent.Message{Role: "assistant", Content: "Answer"}, nil
+}
+
+func TestToolOutcomeTelemetryIsBounded(t *testing.T) {
+	metrics := telemetry.NewChat()
+	var logs, spans strings.Builder
+	recorder := tracing.New(&spans)
+	ctx := tracing.With(context.Background(), recorder)
+	for _, tc := range []struct {
+		outcome string
+		err     error
+	}{
+		{"complete", nil},
+		{"partial", nil},
+		{"unsupported", nil},
+		{"timeout", nil},
+		{"failed", nil},
+		{"", &httpclient.TimeoutError{}},
+	} {
+		registry := outcomeMetricRegistry{
+			result: json.RawMessage(`{"source":"sonarr","status":"` + tc.outcome + `","data":"private-title /private-path"}`),
+			err:    tc.err,
+		}
+		assistant, err := agent.New(&outcomeMetricModel{}, registry, agent.Limits{MaxToolRounds: 1, MaxCallsPerRound: 1, MaxOutputTokens: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assistant.Metrics = metrics
+		assistant.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+		_, _, err = assistant.NewSession().AskWithTrace(ctx, tools.Admin, "private-prompt")
+		if (err != nil) != (tc.err != nil) {
+			t.Fatalf("unexpected tool error: %v", err)
+		}
+	}
+	if err := recorder.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	metrics.ObserveTool("private-title", "private-error", 0)
+	rec := httptest.NewRecorder()
+	metrics.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	output := rec.Body.String() + logs.String() + spans.String()
+	for _, private := range []string{"private-title", "/private-path", "private-prompt", "private-error"} {
+		if strings.Contains(output, private) {
+			t.Fatalf("telemetry leaked %q", private)
+		}
+	}
+	for _, outcome := range []string{"completed", "partial", "unsupported", "timeout", "failed"} {
+		if !strings.Contains(rec.Body.String(), `marmalade_tool_calls_total{outcome="`+outcome+`",tool="get_service_health"}`) ||
+			!strings.Contains(logs.String(), `"outcome":"`+outcome+`"`) ||
+			!strings.Contains(spans.String(), `"outcome":"`+outcome+`"`) {
+			t.Errorf("missing %s telemetry", outcome)
+		}
+	}
+	if !strings.Contains(rec.Body.String(), `marmalade_tool_calls_total{outcome="failed",tool="other"} 1`) {
+		t.Fatal("unknown metric labels were not bounded")
+	}
+}
 
 func TestAgentMetricsRecordSyntheticModelAndToolActivity(t *testing.T) {
 	metrics := telemetry.New()

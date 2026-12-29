@@ -144,7 +144,7 @@ func (w *Web) handleChat(out http.ResponseWriter, req *http.Request) {
 	}
 	answer, traces, err := w.session.AskWithTrace(req.Context(), tools.Admin, input.Message)
 	if err != nil {
-		writeJSON(out, http.StatusBadGateway, map[string]any{"error": err.Error(), "tools": traces})
+		writeJSON(out, http.StatusBadGateway, map[string]any{"error": err.Error(), "tools": traces, "answer": answer})
 		return
 	}
 	writeJSON(out, http.StatusOK, map[string]any{"answer": answer, "tools": traces})
@@ -184,9 +184,9 @@ const webPage = `{{define "chat"}}<!doctype html>
 <script nonce="{{.}}">
 const token={{.}},messages=document.getElementById("messages"),input=document.getElementById("input"),send=document.getElementById("send"),clear=document.getElementById("clear"),logout=document.getElementById("logout");
 function add(who,text){const p=document.createElement("div");p.className="entry";p.textContent=who+": "+text;messages.appendChild(p)}
-async function post(path,data){const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-Marmalade-Token":token},body:JSON.stringify(data)});if(r.status===401){location.reload();throw new Error("Sign in required")}const d=await r.json();if(!r.ok)throw Object.assign(new Error(d.error||"Request failed"),{tools:d.tools});return d}
+async function post(path,data){const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-Marmalade-Token":token},body:JSON.stringify(data)});if(r.status===401){location.reload();throw new Error("Sign in required")}const d=await r.json();if(!r.ok)throw Object.assign(new Error(d.error||"Request failed"),{tools:d.tools,answer:d.answer});return d}
 function showTools(tools){for(const t of tools||[])add("Tool",t.name+(t.source?" ("+t.source+")":"")+": "+t.status+" ("+t.duration_ms+" ms)")}
-send.onclick=async()=>{const text=input.value.trim();if(!text)return;input.value="";add("You",text);send.disabled=true;clear.disabled=true;try{const d=await post("/api/chat",{message:text});showTools(d.tools);add("Marmalade",d.answer)}catch(e){showTools(e.tools);add("Error",e.message)}finally{send.disabled=false;clear.disabled=false}};
+send.onclick=async()=>{const text=input.value.trim();if(!text)return;input.value="";add("You",text);send.disabled=true;clear.disabled=true;try{const d=await post("/api/chat",{message:text});showTools(d.tools);add("Marmalade",d.answer)}catch(e){showTools(e.tools);if(e.answer)add("Marmalade",e.answer);add("Error",e.message)}finally{send.disabled=false;clear.disabled=false}};
 clear.onclick=async()=>{clear.disabled=true;send.disabled=true;try{await post("/api/reset",{});messages.replaceChildren()}catch(e){add("Error",e.message)}finally{clear.disabled=false;send.disabled=false}};
 logout.onclick=async()=>{try{await post("/api/logout",{});location.reload()}catch(e){add("Error",e.message)}};
 </script></body></html>{{end}}`

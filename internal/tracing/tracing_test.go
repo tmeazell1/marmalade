@@ -25,6 +25,7 @@ func TestSpanExportAllowlistAndFailure(t *testing.T) {
 	_, span := Start(ctx, Kind("private title"))
 	span.SetName("private path")
 	span.SetAttributes(attribute.String("service", "secret token"), attribute.String("url", "private url"))
+	span.SetAttributes(attribute.String("turn_id", "private-prompt"), attribute.String("tool_id", "0123456789abcdef"))
 	Finish(span, "private outcome")
 	if err := recorder.Close(context.Background()); err != nil {
 		t.Fatal(err)
@@ -36,6 +37,9 @@ func TestSpanExportAllowlistAndFailure(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"name":"other"`) || !strings.Contains(out.String(), `"service":"other"`) {
 		t.Fatalf("unsafe values were not bounded: %s", out.String())
+	}
+	if strings.Contains(out.String(), "private-prompt") || !strings.Contains(out.String(), `"tool_id":"0123456789abcdef"`) {
+		t.Fatal("correlation IDs were not validated")
 	}
 
 	failed := New(failingWriter{})

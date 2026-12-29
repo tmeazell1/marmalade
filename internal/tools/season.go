@@ -49,7 +49,8 @@ func (r *Registry) seasonEpisodes(ctx context.Context, raw json.RawMessage) (any
 			}
 			total++
 		}
-		return observed("sonarr", struct {
+		hasMore := start+len(items) < total
+		return observedPage("sonarr", struct {
 			SeriesID  int       `json:"series_id"`
 			Season    int       `json:"season"`
 			Page      int       `json:"page"`
@@ -57,7 +58,7 @@ func (r *Registry) seasonEpisodes(ctx context.Context, raw json.RawMessage) (any
 			Available int       `json:"episodes_with_files"`
 			HasMore   bool      `json:"has_more"`
 			Items     []episode `json:"items"`
-		}{id, *args.Season, args.Page, total, available, start+len(items) < total, items}), nil
+		}{id, *args.Season, args.Page, total, available, hasMore, items}, args.Page, hasMore, false), nil
 	}
 	data, err := r.jellyfin.SeasonEpisodes(ctx, args.SeriesID, *args.Season, start, pageSize)
 	if err != nil {
@@ -80,12 +81,13 @@ func (r *Registry) seasonEpisodes(ctx context.Context, raw json.RawMessage) (any
 		}
 		items = append(items, episode{r.text(item.ID), item.EpisodeNumber, r.text(item.Name)})
 	}
-	return observed("jellyfin", struct {
+	hasMore := start+len(items) < data.TotalRecordCount
+	return observedPage("jellyfin", struct {
 		SeriesID string    `json:"series_id"`
 		Season   int       `json:"season"`
 		Page     int       `json:"page"`
 		Total    int       `json:"total"`
 		HasMore  bool      `json:"has_more"`
 		Items    []episode `json:"items"`
-	}{r.text(args.SeriesID), *args.Season, args.Page, data.TotalRecordCount, start+len(items) < data.TotalRecordCount, items}), nil
+	}{r.text(args.SeriesID), *args.Season, args.Page, data.TotalRecordCount, hasMore, items}, args.Page, hasMore, false), nil
 }

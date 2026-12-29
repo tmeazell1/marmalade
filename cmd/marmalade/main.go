@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,6 +20,8 @@ import (
 	"syscall"
 	"time"
 
+	"modernc.org/sqlite"
+
 	"github.com/tmeazell1/marmalade/internal/agent"
 	"github.com/tmeazell1/marmalade/internal/agent/openai"
 	"github.com/tmeazell1/marmalade/internal/budget"
@@ -25,6 +29,7 @@ import (
 	"github.com/tmeazell1/marmalade/internal/check"
 	"github.com/tmeazell1/marmalade/internal/config"
 	"github.com/tmeazell1/marmalade/internal/httpclient"
+	"github.com/tmeazell1/marmalade/internal/obs"
 	"github.com/tmeazell1/marmalade/internal/store"
 	"github.com/tmeazell1/marmalade/internal/telemetry"
 	"github.com/tmeazell1/marmalade/internal/tools"
@@ -68,7 +73,8 @@ var commands = []string{"check", "audit", "chat", "serve", "watch", "budget", "e
 func parseOptions(command string, args []string, errOut io.Writer) (options, bool) {
 	var o options
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
-	flags.SetOutput(errOut)
+	var flagOutput bytes.Buffer
+	flags.SetOutput(&flagOutput)
 	flags.StringVar(&o.configPath, "config", "", "optional YAML configuration path")
 	flags.BoolVar(&o.trace, "trace", false, "write privacy-bounded local trace spans to stderr")
 	switch command {
@@ -104,6 +110,11 @@ func parseOptions(command string, args []string, errOut io.Writer) (options, boo
 		flags.StringVar(&o.month, "month", "", "UTC month (for example 2026-12) for the usage report (default: current)")
 	}
 	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			_, _ = io.Copy(errOut, &flagOutput)
+		} else {
+			report(errOut, "Invalid command option or value; use -h to see supported options.")
+		}
 		return o, false
 	}
 	if flags.NArg() != 0 {
@@ -152,6 +163,28 @@ func runIO(ctx context.Context, args []string, in io.Reader, out, errOut io.Writ
 	if !ok {
 		return 2
 	}
+	commandID, err := obs.NewID()
+	if err != nil {
+		report(errOut, "Could not start command:", err)
+		return 1
+	}
+	started := time.Now()
+	defer func() {
+		outcome := "success"
+		if exitCode != 0 {
+			outcome = "failed"
+		}
+		event := map[string]any{"event": "command", "command": command, "command_id": commandID, "outcome": outcome, "duration_ms": time.Since(started).Milliseconds()}
+		data, err := json.Marshal(event)
+		if err != nil {
+			exitCode = 1
+			return
+		}
+		data = append(data, '\n')
+		if n, err := errOut.Write(data); err != nil || n != len(data) {
+			exitCode = 1
+		}
+	}()
 	if o.trace {
 		errOut = &synchronizedWriter{Writer: errOut}
 		recorder := tracing.New(errOut)
@@ -159,6 +192,7 @@ func runIO(ctx context.Context, args []string, in io.Reader, out, errOut io.Writ
 		traceCtx, span := tracing.Start(ctx, tracing.Command)
 		ctx = traceCtx
 		tracing.Set(span, "command", command)
+		tracing.Set(span, "command_id", commandID)
 		defer func() {
 			outcome := "success"
 			if exitCode != 0 {
@@ -443,5 +477,27 @@ func stopChatOnCancel(ctx context.Context, server *http.Server) error {
 }
 
 func report(w io.Writer, values ...any) {
+	for i, value := range values {
+		err, ok := value.(error)
+		if !ok {
+			continue
+		}
+		var sqliteErr *sqlite.Error
+		if errors.As(err, &sqliteErr) {
+			values[i] = fmt.Sprintf("SQLite operation failed (code %d)", sqliteErr.Code())
+			continue
+		}
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			switch {
+			case errors.Is(err, os.ErrNotExist):
+				values[i] = "filesystem operation failed: file or directory does not exist"
+			case errors.Is(err, os.ErrPermission):
+				values[i] = "filesystem operation failed: permission denied"
+			default:
+				values[i] = "filesystem operation failed"
+			}
+		}
+	}
 	_, _ = fmt.Fprintln(w, values...)
 }

@@ -69,15 +69,31 @@ var categories = map[string]string{
 }
 
 // Summary describes events by count, severity, service, and check type only.
-func Summary(events []store.Event) string {
+func Summary(events []store.Event) (string, error) {
 	counts := map[string]int{}
 	for _, e := range events {
+		switch e.Kind {
+		case store.New, store.Reminder, store.Resolved:
+		default:
+			return "", fmt.Errorf("notification contains an invalid event kind")
+		}
+		switch e.Finding.Severity {
+		case finding.Warning, finding.Critical:
+		default:
+			return "", fmt.Errorf("notification contains an invalid severity")
+		}
+		source := strings.ToLower(e.Finding.Source)
+		switch source {
+		case "sonarr", "radarr", "prowlarr", "jellyfin", "sabnzbd", "qbittorrent":
+		default:
+			return "", fmt.Errorf("notification contains an invalid service")
+		}
 		check, _, _ := strings.Cut(e.Finding.Scope, ":")
 		category := categories[check]
 		if category == "" {
 			category = "finding"
 		}
-		counts[fmt.Sprintf("%s: %s %s (%s)", e.Kind, e.Finding.Severity, category, e.Finding.Source)]++
+		counts[fmt.Sprintf("%s: %s %s (%s)", e.Kind, e.Finding.Severity, category, source)]++
 	}
 	lines := make([]string, 0, len(counts))
 	for line, n := range counts {
@@ -87,12 +103,16 @@ func Summary(events []store.Event) string {
 		lines = append(lines, line)
 	}
 	sort.Strings(lines)
-	return strings.Join(lines, "\n")
+	return strings.Join(lines, "\n"), nil
 }
 
 func (n *Ntfy) Notify(ctx context.Context, events []store.Event) error {
 	if len(events) == 0 {
 		return nil
+	}
+	message, err := Summary(events)
+	if err != nil {
+		return err
 	}
 	priority := "default"
 	for _, e := range events {
@@ -100,7 +120,7 @@ func (n *Ntfy) Notify(ctx context.Context, events []store.Event) error {
 			priority = "high"
 		}
 	}
-	return n.Send(ctx, Summary(events), priority)
+	return n.Send(ctx, message, priority)
 }
 
 // Send posts a message; POST requests are never retried by the HTTP client.

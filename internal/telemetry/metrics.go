@@ -3,9 +3,11 @@ package telemetry
 
 import (
 	"bytes"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -34,6 +36,7 @@ type Metrics struct {
 	modelDuration   *prometheus.HistogramVec
 	modelTokens     *prometheus.CounterVec
 	modelCharges    *prometheus.CounterVec
+	exportFailed    atomic.Bool
 }
 
 func New() *Metrics {
@@ -113,20 +116,31 @@ func (m *Metrics) Handler() http.Handler {
 		families, err := m.registry.Gather()
 		m.snapshotMu.RUnlock()
 		if err != nil {
+			m.exportFailed.Store(true)
 			http.Error(w, "could not gather metrics", http.StatusInternalServerError)
 			return
 		}
 		var body bytes.Buffer
 		for _, family := range families {
 			if _, err := expfmt.MetricFamilyToText(&body, family); err != nil {
+				m.exportFailed.Store(true)
 				http.Error(w, "could not encode metrics", http.StatusInternalServerError)
 				return
 			}
 		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(body.Bytes())
+		n, err := w.Write(body.Bytes())
+		m.exportFailed.Store(err != nil || n != body.Len())
 	})
+}
+
+// ExportError reports the most recent metrics export failure, if any.
+func (m *Metrics) ExportError() error {
+	if m.exportFailed.Load() {
+		return errors.New("metrics export failed")
+	}
+	return nil
 }
 
 func (m *Metrics) ObserveService(service, outcome string, duration time.Duration) {
@@ -173,7 +187,9 @@ func (m *Metrics) ObserveNotification(destination string, succeeded bool) {
 
 func (m *Metrics) ObserveTool(name, outcome string, duration time.Duration) {
 	name = tools.TelemetryName(name)
-	if outcome != "completed" && outcome != "failed" {
+	switch outcome {
+	case "completed", "partial", "unsupported", "timeout", "failed":
+	default:
 		outcome = "failed"
 	}
 	m.toolCalls.WithLabelValues(name, outcome).Inc()

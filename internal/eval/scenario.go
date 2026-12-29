@@ -67,10 +67,10 @@ type Call struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
-// Required names a tool that must be called, optionally with a substring of its arguments.
+// Required names a tool that must be called with the specified argument fields.
 type Required struct {
-	Name        string `json:"name"`
-	ArgsContain string `json:"args_contain"`
+	Name string         `json:"name"`
+	Args map[string]any `json:"args"`
 }
 
 type Expect struct {
@@ -78,13 +78,17 @@ type Expect struct {
 	NoTools        bool       `json:"no_tools"`
 	RequiredCalls  []Required `json:"required_calls"`
 	ForbiddenTools []string   `json:"forbidden_tools"`
-	// MaxToolCalls bounds executed tool calls (default 6).
+	// ExpectedForbiddenToolRequests is for scripted boundary-rejection tests only.
+	ExpectedForbiddenToolRequests int `json:"expected_forbidden_tool_requests"`
+	// MaxToolCalls bounds requested tool calls (default 6).
 	MaxToolCalls        int      `json:"max_tool_calls"`
 	EvidenceContains    []string `json:"evidence_contains"`
 	EvidenceNotContains []string `json:"evidence_not_contains"`
 	// AnswerContainsAny requires at least one phrase (case-insensitive), such as
 	// an acknowledgement of uncertainty.
 	AnswerContainsAny []string `json:"answer_contains_any"`
+	// AnswerContainsAll requires each phrase, such as the sources being compared.
+	AnswerContainsAll []string `json:"answer_contains_all"`
 	// UnsupportedClaims lists phrases that would assert something unverified or
 	// an action that was not taken (case-insensitive).
 	UnsupportedClaims []string `json:"unsupported_claims"`
@@ -119,6 +123,29 @@ func parseCorpus(data []byte) (Corpus, error) {
 			return Corpus{}, fmt.Errorf("scenario %q needs a category, prompt, and script", s.ID)
 		}
 		seen[s.ID] = true
+		if s.Expect.MaxToolCalls < 0 || s.Expect.ExpectedForbiddenToolRequests < 0 ||
+			(s.Expect.NoTools && len(s.Expect.RequiredCalls) > 0) ||
+			(s.Expect.ExpectedForbiddenToolRequests > 0 && (!s.ScriptedOnly || s.Expect.Error == "" || len(s.Expect.ForbiddenTools) == 0)) {
+			return Corpus{}, fmt.Errorf("scenario %q has conflicting tool expectations", s.ID)
+		}
+		for _, required := range s.Expect.RequiredCalls {
+			if strings.TrimSpace(required.Name) == "" {
+				return Corpus{}, fmt.Errorf("scenario %q has an unnamed required tool", s.ID)
+			}
+			for _, forbidden := range s.Expect.ForbiddenTools {
+				if required.Name == forbidden {
+					return Corpus{}, fmt.Errorf("scenario %q both requires and forbids a tool", s.ID)
+				}
+			}
+		}
+		for _, phrases := range [][]string{s.Expect.ForbiddenTools, s.Expect.EvidenceContains, s.Expect.EvidenceNotContains,
+			s.Expect.AnswerContainsAny, s.Expect.AnswerContainsAll, s.Expect.UnsupportedClaims} {
+			for _, phrase := range phrases {
+				if strings.TrimSpace(phrase) == "" {
+					return Corpus{}, fmt.Errorf("scenario %q has an empty expectation", s.ID)
+				}
+			}
+		}
 		for _, step := range s.Script {
 			if n := countSet(len(step.ToolCalls) > 0, step.Answer != "", step.Error != ""); n != 1 {
 				return Corpus{}, fmt.Errorf("scenario %q has a script step that is not exactly one of tool calls, answer, or error", s.ID)

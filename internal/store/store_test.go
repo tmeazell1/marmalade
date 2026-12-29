@@ -1,11 +1,15 @@
 package store
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +25,167 @@ func open(t *testing.T) *Store {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 	return s
+}
+
+func TestDiskFullRollsBackFindingUpdates(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	now := time.Now()
+	existing := finding.Finding{Scope: "disk", DedupeKey: "disk|existing", Severity: finding.Warning}
+	if err := s.Apply(ctx, []finding.Finding{existing}, []string{"disk"}, now); err != nil {
+		t.Fatal(err)
+	}
+	var pages int
+	if err := s.db.QueryRow(`PRAGMA page_count`).Scan(&pages); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA max_page_count = %d`, pages)); err != nil {
+		t.Fatal(err)
+	}
+	added := []finding.Finding{
+		{Scope: "disk", DedupeKey: "disk|new", Severity: finding.Warning},
+		{Scope: "disk", DedupeKey: "disk|large", Severity: finding.Warning, Detail: strings.Repeat("x", 1<<20)},
+	}
+	if err := s.Apply(ctx, added, []string{"disk"}, now.Add(time.Second)); err == nil || !strings.Contains(strings.ToLower(err.Error()), "full") {
+		t.Fatalf("expected a full database error, got %v", err)
+	}
+	events, err := s.Pending(ctx, now, time.Hour)
+	if err != nil || len(events) != 1 || events[0].Finding.DedupeKey != existing.DedupeKey {
+		t.Fatalf("failed transaction changed findings: %+v %v", events, err)
+	}
+}
+
+func TestConcurrentWatcherAndHistoryWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	watcher, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = watcher.Close() }()
+	chat, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = chat.Close() }()
+	start := make(chan struct{})
+	failures := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 20; i++ {
+			f := finding.Finding{Scope: "disk", DedupeKey: fmt.Sprintf("disk|%d", i), Severity: finding.Warning}
+			if err := watcher.Apply(context.Background(), []finding.Finding{f}, nil, time.Now()); err != nil {
+				failures <- err
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 20; i++ {
+			if err := chat.SaveExchange(context.Background(), "fixture", "question", "answer", "[]", time.Now()); err != nil {
+				failures <- err
+				return
+			}
+		}
+	}()
+	close(start)
+	wg.Wait()
+	close(failures)
+	for err := range failures {
+		t.Error(err)
+	}
+	var findings, exchanges int
+	if err := watcher.db.QueryRow(`SELECT COUNT(*) FROM findings`).Scan(&findings); err != nil {
+		t.Fatal(err)
+	}
+	if err := watcher.db.QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&exchanges); err != nil {
+		t.Fatal(err)
+	}
+	if findings != 20 || exchanges != 20 {
+		t.Fatalf("concurrent writes lost data: findings=%d exchanges=%d", findings, exchanges)
+	}
+}
+
+func TestConcurrentIndependentProcessWrites(t *testing.T) {
+	const marker = "marmalade-chat-helper"
+	args := os.Args
+	if len(args) >= 2 && args[len(args)-2] == marker {
+		chat, err := Open(args[len(args)-1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = chat.Close() }()
+		if _, err := fmt.Fprintln(os.Stdout, "ready"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bufio.NewReader(os.Stdin).ReadString('\n'); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 20; i++ {
+			if err := chat.SaveExchange(context.Background(), "fixture", "question", "answer", "[]", time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return
+	}
+
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	watcher, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = watcher.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestConcurrentIndependentProcessWrites$", "--", marker, path)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if line, err := bufio.NewReader(stdout).ReadString('\n'); err != nil || strings.TrimSpace(line) != "ready" {
+		cancel()
+		_ = cmd.Wait()
+		t.Fatalf("child did not start: %q %v %s", line, err, stderr.String())
+	}
+	if _, err := fmt.Fprintln(stdin, "start"); err != nil {
+		cancel()
+		_ = cmd.Wait()
+		t.Fatal(err)
+	}
+	_ = stdin.Close()
+	for i := 0; i < 20; i++ {
+		f := finding.Finding{Scope: "disk", DedupeKey: fmt.Sprintf("disk|%d", i), Severity: finding.Warning}
+		if err := watcher.Apply(ctx, []finding.Finding{f}, nil, time.Now()); err != nil {
+			cancel()
+			_ = cmd.Wait()
+			t.Fatal(err)
+		}
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("child failed: %v %s", err, stderr.String())
+	}
+	var findings, exchanges int
+	if err := watcher.db.QueryRow(`SELECT COUNT(*) FROM findings`).Scan(&findings); err != nil {
+		t.Fatal(err)
+	}
+	if err := watcher.db.QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&exchanges); err != nil {
+		t.Fatal(err)
+	}
+	if findings != 20 || exchanges != 20 {
+		t.Fatalf("independent processes lost data: findings=%d exchanges=%d", findings, exchanges)
+	}
 }
 
 func TestStoppedDatabaseBackupRestoresFindingsAndHistory(t *testing.T) {

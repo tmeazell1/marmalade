@@ -21,6 +21,8 @@ import (
 
 const remindAfter = 24 * time.Hour
 
+var errLogOutput = errors.New("watch log output failed")
+
 type Runner struct {
 	// Check runs the monitors with the given run start time.
 	Check          func(context.Context, time.Time) monitors.Result
@@ -49,11 +51,20 @@ type Runner struct {
 func (r *Runner) RunOnce(ctx context.Context) (runErr error) {
 	started := time.Now()
 	outcome := string(obs.Failed)
+	stage := "initialization"
+	runID := ""
+	findings, incomplete := 0, 0
 	ctx, span := tracing.Start(ctx, tracing.Run)
 	defer func() {
 		tracing.Finish(span, outcome)
 		if err := tracing.Error(ctx); err != nil {
 			runErr, outcome = err, string(obs.Failed)
+		}
+		if err := writeLog(r.Log, map[string]any{
+			"event": "watch_run", "run_id": runID, "outcome": outcome, "stage": stage,
+			"findings": findings, "incomplete_reports": incomplete, "duration_ms": time.Since(started).Milliseconds(),
+		}); err != nil {
+			runErr, outcome = errors.Join(runErr, err), string(obs.Failed)
 		}
 		if r.Metrics != nil {
 			finished := time.Now()
@@ -69,10 +80,16 @@ func (r *Runner) RunOnce(ctx context.Context) (runErr error) {
 	if err := tracing.Error(ctx); err != nil {
 		return err
 	}
-	ctx, runID, err := obs.Ensure(ctx, obs.Run)
+	var err error
+	ctx, runID, err = obs.Ensure(ctx, obs.Run)
 	if err != nil {
 		return err
 	}
+	if !obs.ValidID(runID) {
+		return fmt.Errorf("invalid run correlation ID")
+	}
+	tracing.Set(span, "run_id", runID)
+	stage = "checks"
 	runCtx, cancel := context.WithTimeout(ctx, r.Interval)
 	defer cancel()
 	result := r.Check(runCtx, started)
@@ -86,23 +103,24 @@ func (r *Runner) RunOnce(ctx context.Context) (runErr error) {
 		return runCtx.Err()
 	}
 	finding.Redact(result.Findings, r.Redact)
+	findings, incomplete = len(result.Findings), len(result.Errors)
 	for i := range result.Errors {
 		result.Errors[i] = r.Redact(result.Errors[i])
-		if _, err := fmt.Fprintf(r.Log, "Check failed (run %s): %s\n", runID, result.Errors[i]); err != nil {
-			return err
-		}
 	}
 	status := result.Status()
+	stage = "persist_findings"
 	if err := r.Store.Apply(ctx, result.Findings, result.Completed, started); err != nil {
 		return err
 	}
 	if r.Metrics != nil {
+		stage = "findings_snapshot"
 		counts, err := r.Store.ActiveCounts(ctx)
 		if err != nil {
 			return err
 		}
 		r.Metrics.SetFindings(counts, time.Now())
 	}
+	stage = "record_run"
 	if err := r.Store.RecordRun(ctx, runID, started, time.Now(), len(result.Findings), status, result.Errors); err != nil {
 		return err
 	}
@@ -110,6 +128,7 @@ func (r *Runner) RunOnce(ctx context.Context) (runErr error) {
 	r.lastRun, r.lastErrors, r.lastStatus, r.lastRunID = time.Now(), len(result.Errors), status, runID
 	r.mu.Unlock()
 
+	stage = "pending_notifications"
 	events, err := r.Store.Pending(ctx, started, remindAfter)
 	if err != nil {
 		return err
@@ -117,16 +136,24 @@ func (r *Runner) RunOnce(ctx context.Context) (runErr error) {
 	if len(events) > 0 {
 		var failures []error
 		for _, n := range r.Notifiers {
+			stage = "notification"
 			err := n.Notify(ctx, events)
+			destination := "other"
+			switch n.(type) {
+			case notify.Console:
+				destination = "console"
+			case *notify.Ntfy:
+				destination = "ntfy"
+			}
 			if r.Metrics != nil {
-				destination := "other"
-				switch n.(type) {
-				case notify.Console:
-					destination = "console"
-				case *notify.Ntfy:
-					destination = "ntfy"
-				}
 				r.Metrics.ObserveNotification(destination, err == nil)
+			}
+			delivery := "success"
+			if err != nil {
+				delivery = "failed"
+			}
+			if logErr := writeLog(r.Log, map[string]any{"event": "notification_delivery", "run_id": runID, "destination": destination, "outcome": delivery}); logErr != nil {
+				return logErr
 			}
 			if err != nil {
 				failures = append(failures, err)
@@ -139,6 +166,7 @@ func (r *Runner) RunOnce(ctx context.Context) (runErr error) {
 			// Leave events pending so they are retried on the next run.
 			return errors.Join(failures...)
 		}
+		stage = "mark_notified"
 		if err := r.Store.MarkNotified(ctx, events, started); err != nil {
 			return err
 		}
@@ -146,6 +174,7 @@ func (r *Runner) RunOnce(ctx context.Context) (runErr error) {
 	r.mu.Lock()
 	r.notifyFailed = false
 	r.mu.Unlock()
+	stage = "finished"
 	if status != obs.Complete {
 		outcome = string(status)
 		return fmt.Errorf("monitor checks incomplete (%s)", status)
@@ -154,15 +183,28 @@ func (r *Runner) RunOnce(ctx context.Context) (runErr error) {
 	return nil
 }
 
+func writeLog(w io.Writer, event map[string]any) error {
+	if w == nil {
+		return errLogOutput
+	}
+	data, err := json.Marshal(event)
+	if err != nil {
+		return errLogOutput
+	}
+	data = append(data, '\n')
+	if n, err := w.Write(data); err != nil || n != len(data) {
+		return errLogOutput
+	}
+	return nil
+}
+
 // Loop runs immediately, then every Interval until the context is cancelled.
 func (r *Runner) Loop(ctx context.Context) error {
 	ticker := time.NewTicker(r.Interval)
 	defer ticker.Stop()
 	for {
-		if err := r.RunOnce(ctx); err != nil && ctx.Err() == nil {
-			if _, writeErr := fmt.Fprintln(r.Log, "Watch run failed:", r.Redact(err.Error())); writeErr != nil {
-				return writeErr
-			}
+		if err := r.RunOnce(ctx); errors.Is(err, errLogOutput) {
+			return err
 		}
 		select {
 		case <-ctx.Done():

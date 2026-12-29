@@ -93,17 +93,35 @@ func TestResponseBodyTimeoutIsTyped(t *testing.T) {
 	}
 }
 
+type cancelObserver struct {
+	cancel   context.CancelFunc
+	attempts int
+}
+
+func (o *cancelObserver) ObserveAttempt(_ string, _ string, _ int) {
+	o.attempts++
+	o.cancel()
+}
+
+func (*cancelObserver) ObserveTimeout(string) {}
+
 func TestCancellationDuringBackoff(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer server.Close()
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	defer cancel()
 	client := New(nil)
+	client.Backoff = time.Hour
+	observer := &cancelObserver{cancel: cancel}
+	client.Observer = observer
 	req, _ := NewRequest(ctx, http.MethodGet, server.URL, nil)
 	if _, err := client.Do(req, "fake"); err == nil {
 		t.Fatal("canceled request succeeded")
+	}
+	if observer.attempts != 1 {
+		t.Fatalf("expected one attempt before cancellation, got %d", observer.attempts)
 	}
 }
 

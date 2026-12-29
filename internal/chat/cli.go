@@ -58,6 +58,11 @@ func CLI(ctx context.Context, session Session, in io.Reader, out io.Writer) erro
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if answer != "" {
+				if _, writeErr := fmt.Fprintf(out, "Marmalade: %s\n", answer); writeErr != nil {
+					return writeErr
+				}
+			}
 			if _, err := fmt.Fprintf(out, "Error: %s\n", err); err != nil {
 				return err
 			}

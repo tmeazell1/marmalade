@@ -12,6 +12,9 @@ to the loopback prototype; remote or family access is not supported.
 | OpenAI | System prompt, your messages, up to the last 8 turns (120 KB), tool definitions, and tool results | Each chat model request, and `eval --live` | Tool results are bounded (32 KB each) and have configured secrets redacted. Titles, filenames, paths, and service messages are **not** anonymized. |
 | ntfy | Counts, severity, service name, and problem type only | `watch --notify`, `watch --test-notification` | No titles, paths, or details. Your topic name acts as the secret: use a long random one. |
 
+Notification event kind, severity, and service are validated before sending; an
+invalid value fails delivery instead of sending untrusted metadata.
+
 Nothing is sent to OpenAI by `check`, `audit`, `watch`, `budget`, or
 `eval` (scripted). `eval --live` sends only the synthetic corpus and fixture
 data, never your library, credentials, or `.env` contents.
@@ -28,6 +31,8 @@ rely on your Windows profile permissions). Never place these files in the reposi
 
 Findings and chat history can contain media titles and paths. Configured
 secrets are redacted before saving; other private text is not detected.
+If a history save or retention cleanup fails, the chat reports an error even
+when an answer is available; the exchange may not have been saved.
 
 The application does not intentionally store API keys, passwords, the OpenAI
 key, `MARMALADE_WEB_PASSWORD` (sessions are in memory only), or raw tool
@@ -41,12 +46,16 @@ Diagnostic logs go to the terminal (stderr). Service-request events are JSON
 with allowlisted service and method names, outcome, status, attempt, and
 duration. Model-request JSON events include a random request ID, outcome,
 duration, and provider token counts when available. Tool-call JSON events contain
-a fixed tool name, outcome, duration, and random turn/tool IDs. These events omit
-prompts, answers, tool arguments, and provider response bodies. Other diagnostic messages remain plain text. These messages contain
-run IDs, check failure summaries (configured
-secrets redacted), and notification or budget errors. Request logging omits
-URLs, headers, and response bodies, but error summaries are not yet restricted
-to a privacy-safe allowlist. Command output and console notifications can
+a fixed tool name, outcome, duration, and random turn/tool IDs. Command and
+watch-run JSON events include outcomes and durations; watch events also include
+counts and a bounded failure stage. Notification-delivery events include only a
+bounded destination and outcome. These structured events omit prompts, answers,
+tool arguments, titles, paths, and provider response bodies. Other diagnostic
+messages remain plain text and may include sensitive error details. Filesystem
+path errors reported by commands omit the path; SQLite diagnostics report a
+numeric error code instead of database-supplied text. Unknown configuration
+keys and invalid command-option values are not echoed. Command
+output and console notifications can
 contain media titles, paths, questions, and answers. Treat terminal output as
 private.
 
@@ -63,8 +72,9 @@ disabled by default; see [operations.md](operations.md).
 
 Opt-in `--trace` writes local OpenTelemetry span events to stderr; it has no
 remote exporter. Spans contain only random trace/span IDs, time and duration,
-and bounded command, service, tool, and outcome attributes. Span IDs are not
-the existing run/turn/model/tool log correlation IDs. Other stderr output is
+and bounded command, service, tool, and outcome attributes. Relevant spans also
+carry the random command/run/turn/model/tool correlation IDs from logs or
+records; these are distinct from trace/span IDs. Other stderr output is
 not restricted to this span allowlist, so protect any captured log file.
 
 ## Controls

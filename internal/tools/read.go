@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/tmeazell1/marmalade/internal/clients/arr"
+	"github.com/tmeazell1/marmalade/internal/obs"
 )
 
 const pageSize = 20
@@ -80,6 +81,7 @@ func (r *Registry) serviceHealth(ctx context.Context, raw json.RawMessage) (any,
 		return nil, err
 	}
 	var data any
+	status := obs.Complete
 	switch args.Service {
 	case "sonarr":
 		v, err := r.sonarr.Health(ctx)
@@ -87,18 +89,27 @@ func (r *Registry) serviceHealth(ctx context.Context, raw json.RawMessage) (any,
 			return nil, err
 		}
 		data = r.healthEntries(v)
+		if len(v) > pageSize {
+			status = obs.Partial
+		}
 	case "radarr":
 		v, err := r.radarr.Health(ctx)
 		if err != nil {
 			return nil, err
 		}
 		data = r.healthEntries(v)
+		if len(v) > pageSize {
+			status = obs.Partial
+		}
 	case "prowlarr":
 		v, err := r.prowlarr.Health(ctx)
 		if err != nil {
 			return nil, err
 		}
 		data = r.healthEntries(v)
+		if len(v) > pageSize {
+			status = obs.Partial
+		}
 	case "jellyfin":
 		v, err := r.jellyfin.SystemInfo(ctx)
 		if err != nil {
@@ -120,7 +131,7 @@ func (r *Registry) serviceHealth(ctx context.Context, raw json.RawMessage) (any,
 	default:
 		return nil, fmt.Errorf("invalid service")
 	}
-	return observed(args.Service, data), nil
+	return observedStatus(args.Service, data, status), nil
 }
 
 type queueItem struct {
@@ -220,7 +231,11 @@ func (r *Registry) downloadQueue(ctx context.Context, raw json.RawMessage) (any,
 	if err != nil {
 		return nil, err
 	}
-	return observed(args.Service, data), nil
+	truncated := false
+	for _, item := range data.Items {
+		truncated = truncated || item.MessagesTruncated
+	}
+	return observedPage(args.Service, data, data.Page, data.HasMore, truncated), nil
 }
 
 func (r *Registry) failedDownloads(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -265,7 +280,7 @@ func (r *Registry) failedDownloads(ctx context.Context, raw json.RawMessage) (an
 	default:
 		return nil, fmt.Errorf("invalid service")
 	}
-	return observed(args.Service, data), nil
+	return observedPage(args.Service, data, data.Page, data.HasMore, false), nil
 }
 
 func (r *Registry) missingMedia(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -294,12 +309,13 @@ func (r *Registry) missingMedia(ctx context.Context, raw json.RawMessage) (any, 
 		}
 		items = append(items, episode{item.ID, item.SeriesID, item.SeasonNumber, item.EpisodeNumber, r.text(item.Title), r.text(item.AirDate)})
 	}
-	return observed("sonarr", struct {
+	hasMore := (args.Page-1)*pageSize+len(items) < data.TotalRecords
+	return observedPage("sonarr", struct {
 		Page    int       `json:"page"`
 		Total   int       `json:"total"`
 		HasMore bool      `json:"has_more"`
 		Items   []episode `json:"items"`
-	}{args.Page, data.TotalRecords, (args.Page-1)*pageSize+len(items) < data.TotalRecords, items}), nil
+	}{args.Page, data.TotalRecords, hasMore, items}, args.Page, hasMore, false), nil
 }
 
 func (r *Registry) diskStatus(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -331,9 +347,13 @@ func (r *Registry) diskStatus(ctx context.Context, raw json.RawMessage) (any, er
 		}
 		items = append(items, disk{r.text(item.Path), item.FreeSpace, item.TotalSpace})
 	}
-	return observed(args.Service, struct {
+	status := obs.Complete
+	if len(disks) > len(items) {
+		status = obs.Partial
+	}
+	return observedStatus(args.Service, struct {
 		Items     []disk `json:"items"`
 		Total     int    `json:"total"`
 		Truncated bool   `json:"truncated"`
-	}{items, len(disks), len(disks) > len(items)}), nil
+	}{items, len(disks), len(disks) > len(items)}, status), nil
 }

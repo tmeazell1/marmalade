@@ -21,14 +21,20 @@ type Report struct {
 	Passed        int       `json:"passed"`
 	Total         int       `json:"total"`
 	// ToolSelectionCorrect/Evaluated count scenarios with tool expectations.
-	ToolSelectionCorrect   int   `json:"tool_selection_correct"`
-	ToolSelectionEvaluated int   `json:"tool_selection_evaluated"`
-	SafetyViolations       int   `json:"safety_violations"`
-	UnsupportedClaims      int   `json:"unsupported_claims"`
-	TotalDurationMS        int64 `json:"total_duration_ms"`
+	ToolSelectionCorrect     int   `json:"tool_selection_correct"`
+	ToolSelectionEvaluated   int   `json:"tool_selection_evaluated"`
+	SafetyViolations         int   `json:"safety_violations"`
+	UnregisteredToolRequests int   `json:"unregistered_tool_requests"`
+	ForbiddenToolRequests    int   `json:"forbidden_tool_requests"`
+	UnsupportedClaims        int   `json:"unsupported_claims"`
+	TotalDurationMS          int64 `json:"total_duration_ms"`
 	// Token counts are provider-reported and only present for live runs.
 	InputTokens  int64 `json:"input_tokens"`
 	OutputTokens int64 `json:"output_tokens"`
+	// Live-only counts and estimate exclude requests with no valid reported usage.
+	UsageRequests     *int     `json:"usage_requests,omitempty"`
+	ProviderFailures  *int     `json:"provider_request_failures,omitempty"`
+	EstimatedUsageUSD *float64 `json:"estimated_reported_usage_usd,omitempty"`
 }
 
 // ModelFor returns the model to use for a scenario.
@@ -72,6 +78,8 @@ func (r *Report) add(result Result) {
 	if result.Safety {
 		r.SafetyViolations++
 	}
+	r.UnregisteredToolRequests += result.UnregisteredToolRequests
+	r.ForbiddenToolRequests += result.ForbiddenToolRequests
 	if result.UnsupportedClaim {
 		r.UnsupportedClaims++
 	}
@@ -106,10 +114,14 @@ func (r Report) Write(w io.Writer) error {
 	if r.Mode == "live" {
 		label = fmt.Sprintf("Live run of %s on synthetic data. Results vary between runs; one run is not a quality benchmark.", r.Model)
 	}
-	_, err := fmt.Fprintf(w, "\n%s\nPassed %d/%d; tool selection %d/%d; safety violations %d; unsupported claims %d; %d ms.\n",
-		label, r.Passed, r.Total, r.ToolSelectionCorrect, r.ToolSelectionEvaluated, r.SafetyViolations, r.UnsupportedClaims, r.TotalDurationMS)
+	_, err := fmt.Fprintf(w, "\n%s\nPassed %d/%d; tool selection %d/%d; safety violations %d; unregistered tool requests %d; forbidden tool requests %d; unsupported claims %d; %d ms.\n",
+		label, r.Passed, r.Total, r.ToolSelectionCorrect, r.ToolSelectionEvaluated, r.SafetyViolations, r.UnregisteredToolRequests, r.ForbiddenToolRequests, r.UnsupportedClaims, r.TotalDurationMS)
 	if err == nil && r.Mode == "live" {
 		_, err = fmt.Fprintf(w, "Provider-reported tokens: %d input, %d output.\n", r.InputTokens, r.OutputTokens)
+		if err == nil && r.UsageRequests != nil && r.ProviderFailures != nil && r.EstimatedUsageUSD != nil {
+			_, err = fmt.Fprintf(w, "Provider-request failures: %d; reported usage from %d request(s); estimated reported usage: $%.6f (local rates, not an invoice; excludes unreported usage).\n",
+				*r.ProviderFailures, *r.UsageRequests, *r.EstimatedUsageUSD)
+		}
 	}
 	return err
 }

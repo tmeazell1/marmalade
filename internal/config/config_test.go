@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -31,10 +32,11 @@ func TestLoadYAMLAndEnvironment(t *testing.T) {
 
 func TestLoadRejectsUnknownAndInvalidBudget(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(path, []byte("UNKNOWN_OPTION: value\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("private-title-fake-secret: value\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Load(path, func(string) (string, bool) { return "", false }); err == nil {
+	_, err := Load(path, func(string) (string, bool) { return "", false })
+	if err == nil || !strings.Contains(err.Error(), "unknown configuration variable") || strings.Contains(err.Error(), "private-title-fake-secret") {
 		t.Fatal("unknown configuration was accepted")
 	}
 	for _, value := range []string{"-1", "NaN", "+Inf", "not-a-number"} {
@@ -43,6 +45,14 @@ func TestLoadRejectsUnknownAndInvalidBudget(t *testing.T) {
 		}); err == nil {
 			t.Fatalf("invalid budget %q accepted", value)
 		}
+	}
+}
+
+func TestLoadMissingConfigDoesNotExposePath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "private-title-fake-secret", "config.yaml")
+	_, err := Load(path, func(string) (string, bool) { return "", false })
+	if !errors.Is(err, os.ErrNotExist) || strings.Contains(err.Error(), "private-title-fake-secret") {
+		t.Fatalf("missing config error should preserve its category without exposing its path: %v", err)
 	}
 }
 

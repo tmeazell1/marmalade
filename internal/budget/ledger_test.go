@@ -2,8 +2,10 @@ package budget
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -155,6 +157,51 @@ func TestBudgetFailsClosedAndResetsByUTCMonth(t *testing.T) {
 	}
 }
 
+func TestFullDatabaseRetainsInterruptedReservation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "budget.sqlite")
+	ledger, err := Open(path, 0.5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reservation, err := ledger.Reserve(context.Background(), modelName, 10, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		`CREATE TABLE pressure (data TEXT)`,
+		`CREATE TRIGGER fill_on_settle BEFORE UPDATE ON reservations BEGIN INSERT INTO pressure VALUES (hex(zeroblob(524288))); END`,
+	} {
+		if _, err := ledger.db.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var pages int
+	if err := ledger.db.QueryRow(`PRAGMA page_count`).Scan(&pages); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.db.Exec(fmt.Sprintf(`PRAGMA max_page_count = %d`, pages)); err != nil {
+		t.Fatal(err)
+	}
+	if err := reservation.Settle(context.Background(), openai.Usage{InputTokens: 10, OutputTokens: 10}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "full") {
+		t.Fatalf("expected a full database error, got %v", err)
+	}
+	if err := ledger.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ledger, err = Open(path, 0.5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ledger.Close() }()
+	status, err := ledger.Status(context.Background())
+	if err != nil || status.Unsettled != 1 {
+		t.Fatalf("interrupted reservation was lost: %+v %v", status, err)
+	}
+	if _, err := ledger.Reserve(context.Background(), modelName, 10, 100); err == nil {
+		t.Fatal("interrupted reservation did not block a new request")
+	}
+}
+
 func TestExcessUsageBlocksFurtherRequests(t *testing.T) {
 	ledger, err := Open(filepath.Join(t.TempDir(), "budget.sqlite"), 1)
 	if err != nil {
@@ -170,5 +217,39 @@ func TestExcessUsageBlocksFurtherRequests(t *testing.T) {
 	}
 	if _, err := ledger.Reserve(context.Background(), modelName, 10, 100); err == nil {
 		t.Fatal("excess usage did not block subsequent requests")
+	}
+}
+
+func TestHistoricalChargesSurvivePricingProfileChanges(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "budget.sqlite")
+	ledger, err := Open(path, 0.9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	ledger.now = func() time.Time { return now }
+	// Simulate reservations recorded by an earlier release with different prices.
+	_, err = ledger.db.Exec(`INSERT INTO reservations(month, model, amount_nano, output_limit, state, created_at, input_tokens, output_tokens, outcome)
+			VALUES (?, ?, 300000000, 100, 'settled', ?, 1000, 20, 'provider_usage'),
+			       (?, ?, 200000000, 100, 'reserved', ?, NULL, NULL, NULL)`,
+		"2026-12", modelName, now.Format(time.RFC3339Nano), "2026-11", modelName, now.AddDate(0, -1, 0).Format(time.RFC3339Nano))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ledger, err = Open(path, 0.9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ledger.Close() }()
+	ledger.now = func() time.Time { return now }
+	status, err := ledger.Status(context.Background())
+	if err != nil || status.ChargedUSD != 0.3 || status.ReservedUSD != 0.2 || status.Unsettled != 1 {
+		t.Fatalf("historical prices changed after reopening: %+v %v", status, err)
+	}
+	if _, err := ledger.Reserve(context.Background(), modelName, 10, 100); err == nil {
+		t.Fatal("historical charges and unsettled reservation did not block overspending")
 	}
 }

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -84,7 +85,14 @@ func Load(path string, lookup func(string) (string, bool)) (Config, error) {
 	if path != "" {
 		f, err := os.Open(path)
 		if err != nil {
-			return Config{}, fmt.Errorf("open config: %w", err)
+			switch {
+			case errors.Is(err, os.ErrNotExist):
+				return Config{}, fmt.Errorf("open config: %w", os.ErrNotExist)
+			case errors.Is(err, os.ErrPermission):
+				return Config{}, fmt.Errorf("open config: %w", os.ErrPermission)
+			default:
+				return Config{}, errors.New("open config: filesystem operation failed")
+			}
 		}
 		defer func() { _ = f.Close() }()
 		if err := yaml.NewDecoder(f).Decode(&values); err != nil {
@@ -93,7 +101,7 @@ func Load(path string, lookup func(string) (string, bool)) (Config, error) {
 		}
 		for name := range values {
 			if !names[name] {
-				return Config{}, fmt.Errorf("unknown configuration variable %q", name)
+				return Config{}, errors.New("unknown configuration variable; check the supported variable names")
 			}
 		}
 	}

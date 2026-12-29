@@ -96,14 +96,22 @@ func runWatch(ctx context.Context, cfg config.Config, client *httpclient.Client,
 			})
 		},
 		Store: state, Notifiers: notifiers, Redact: cfg.Redactor(), Log: errOut, Interval: interval,
-		TelemetryError: func() error { return tracing.Error(ctx) },
+		TelemetryError: func() error {
+			if err := tracing.Error(ctx); err != nil {
+				return err
+			}
+			if metrics != nil {
+				return metrics.ExportError()
+			}
+			return nil
+		},
 	}
 	if metrics != nil {
 		runner.Metrics = metrics
 	}
 	if o.once {
 		if err := runner.RunOnce(ctx); err != nil {
-			report(errOut, "Watch run failed:", runner.Redact(err.Error()))
+			report(errOut, "Watch run failed or monitor checks incomplete; see the watch_run event.")
 			return 1
 		}
 		return 0
