@@ -364,11 +364,17 @@ Decision for now: Phase 1 = authenticated Marmalade web chat + CLI + ntfy. Use J
 
 **Goal:** make read-only investigations measurably useful, diagnosable, privacy-conscious, and reliable before designing or enabling any mutation of the media stack. Phase 2 adds no Sonarr, Radarr, Jellyfin, download-client, indexer, filesystem, or shell write capability.
 
+**Status:** Phase 2 is closed by the user's decision on 2026-12-29, with the
+unchecked items below retained as open limitations and pre-write gates, not
+represented as passed. Phase 3 design and disposable-test preparation are
+authorized; live writes are not. In particular, CI is red and the evaluation
+baseline and dashboard with live metric data remain unverified.
+
 Work in the following order. Each step should remain useful on its own and should be tested locally with fake services and scripted model responses.
 
 #### 2.1 Establish a read-only baseline
 
-- [ ] Record a small, sanitized baseline for the six configured services: command latency, error rate, timeout behavior, audit completeness, and one representative investigation. Never capture live titles, paths, URLs, credentials, or raw responses in committed fixtures. *Status: the user recorded a baseline in [docs/record.md](docs/record.md) and verified a season-status investigation using `search_titles` and `get_season_episodes`. The record reports a complete audit and no observed retries/timeouts; investigation elapsed time and a quantified service error rate are not recorded.*
+- [x] Record a small, sanitized baseline for the six configured services: command latency, error rate, timeout behavior, audit completeness, and one representative investigation. Never capture live titles, paths, URLs, credentials, or raw responses in committed fixtures. *Status: [docs/record.md](docs/record.md) records 0/18 failed probes, a complete audit, no observed retries/timeouts, and a single 8.1936783-second simple chat question. The user previously verified a season-status investigation using `search_titles` and `get_season_episodes`; the timed question was not identified as that investigation. These observations are not long-term reliability or quality measurements.*
 - [x] Define shared result semantics for success, partial completion, unsupported data, timeout, and failure. Preserve the existing invariant that an incomplete source is not proof of absence and cannot resolve a finding. *Status: `obs.Status` and `obs.Classify` drive monitor results and tool evidence; tool traces, metrics, and spans distinguish incomplete and failed outcomes. Paginated results report partial when other pages may be needed, including a final page requested independently. Field-level text truncation and changing service snapshots are not guaranteed complete.*
 - [x] Add correlation IDs for a command/run, agent turn, model request, and individual tool call. Pass IDs through logs and traces without using them as metric labels. *Status: random command, run, turn, model, and tool IDs appear in corresponding logs or records and local spans; trace/span IDs remain separate.*
 - [x] Document which local databases contain budget, finding/run, or chat data; how to back them up, inspect them, reset them, and protect the containing directory. *See [docs/data-flow.md](docs/data-flow.md) and [docs/operations.md](docs/operations.md).*
@@ -388,7 +394,7 @@ Work in the following order. Each step should remain useful on its own and shoul
 #### 2.3 Reconcile model usage and cost
 
 - [x] Keep the existing preflight budget reservation as the admission-control mechanism. Separately record returned provider usage, estimated cost, reservation/settlement outcome, model identifier, and request time for each call. *Status: new reservations store a random model-request ID shared with the model log; older rows have no ID.*
-- [ ] Compare ledger estimates to provider-reported token usage and the user's provider usage export/console. Document that provider usage is authoritative for billing and that the local ledger is not an account-wide hard limit. *Status: documented and reportable; the first comparison against OpenAI's usage page is yours to do.*
+- [x] Compare ledger estimates to provider-reported token usage and the user's provider usage export/console. Document that provider usage is authoritative for billing and that the local ledger is not an account-wide hard limit. *Status: the user compared the monthly totals and accepted the difference; see [docs/record.md](docs/record.md). This is not a request-by-request reconciliation.*
 - [x] Add a cost/status command or report with UTC period, estimates, observed usage where available, pending/unsettled reservations, and any reconciliation gap. Keep manual verified-cost reconciliation explicit; never silently replace a conservative estimate with a guess. *Status: `budget` and `budget --month`.*
 - [x] Test absent/malformed usage, request cancellation, provider errors, duplicate settlement, model pricing changes, month boundaries, concurrent requests, and database failure. Preserve the rule that uncertain usage retains a reservation until explicitly reconciled. *Status: tests cover historical charges and reservations across a simulated pricing-profile change. Unsupported models are rejected; pricing is a code constant and must be reviewed manually.*
 - [x] Do not add a remote billing API integration unless it is needed and the credential scope, retention, and failure behavior are reviewed first. *None added.*
@@ -403,7 +409,7 @@ Work in the following order. Each step should remain useful on its own and shoul
 - [ ] Add Prometheus metrics for run counts/outcomes/duration, service request outcomes/duration, tool call counts/duration, model tokens and estimated/observed cost, active findings by severity/category, and notification outcomes. Use bounded labels from fixed enums only; never label by title, path, URL, ID, error string, or prompt. *Status: opt-in watch and chat metrics cover these counts, timings, tokens, and conservative ledger charges; injected untrusted values are tested across metric label inputs. Provider-reported monetary cost is not available.*
 - [x] Keep `/metrics` and trace export disabled or loopback-only by default. Before any remote endpoint/exporter, document authentication, TLS, firewall assumptions, and data sent to the collector. *Status: metrics are opt-in loopback listeners and tracing is opt-in local stderr only.*
 - [x] Add tests that deliberately inject secret-like strings and private fake titles/paths into errors and verify they do not appear in logs, traces, metrics labels, or default reports. *Status: synthetic tests cover structured events, spans, metrics, evaluation reports, and configuration/budget filesystem failures. These tests are not proof that every free-form diagnostic is private. User-requested audit and chat output can contain private data.*
-- [ ] Add a small Grafana dashboard only after metric names/labels stabilize. Include service availability, monitor run freshness/errors, open findings by severity, tool/model latency, token usage, and estimated vs. provider-reported cost; avoid panels that expose private item names. *Status: local dashboard JSON has nine panels and tests verify its metric names against a synthetic scrape; Grafana import/visual validation remains, and provider-reported monetary cost is unavailable.*
+- [ ] Add a small Grafana dashboard only after metric names/labels stabilize. Include service availability, monitor run freshness/errors, open findings by severity, tool/model latency, token usage, and estimated vs. provider-reported cost; avoid panels that expose private item names. *Status: local dashboard JSON has nine panels and tests verify its metric names against a synthetic scrape. The user reports that the dashboard looks good, but it had no data, so populated panels and queries remain unverified; provider-reported monetary cost is unavailable.*
 
 **Exit:** telemetry is useful for diagnosing a failed or slow run, contains no raw/private payloads in tests, and is not reachable outside loopback by default.
 
@@ -422,7 +428,7 @@ Work in the following order. Each step should remain useful on its own and shoul
 
 - [x] Document how to run `check`, `audit`, `watch`, and the local admin chat; how to read partial results; how to test ntfy without sending media details; and how to stop/disable model calls, notifications, telemetry, and web access. *Status: [docs/operations.md](docs/operations.md).*
 - [x] Document local password/session assumptions, database locations/permissions, backup and retention behavior, port exposure, TLS requirements, and recovery after a failed upgrade or corrupted state database.
-- [ ] Add safe synthetic examples and dashboard screenshots/fixtures only. Do not copy real titles, paths, service URLs, ntfy topics, or credentials into the repository. *Status: synthetic audit and chat examples and a dashboard definition exist; dashboard import and visual validation remain.*
+- [ ] Add safe synthetic examples and dashboard screenshots/fixtures only. Do not copy real titles, paths, service URLs, ntfy topics, or credentials into the repository. *Status: synthetic audit and chat examples and a dashboard definition exist; the user reviewed the empty dashboard, but populated panels remain unverified.*
 - [x] Keep phone/family access out of scope until authentication, TLS, authorization roles, privacy boundaries, and deployment/network assumptions are designed together.
 
 **Exit:** a fresh install and recovery can be followed using only documented, sanitized examples; remote access is explicitly not supported by the loopback prototype.
@@ -431,25 +437,25 @@ Work in the following order. Each step should remain useful on its own and shoul
 
 Phase 3 must not begin adding live write calls until all of these are true:
 
-- [ ] All Phase 2 exits above are met and the full CI pipeline is green. *Status: CI on `main` fails at commit 9005c5b. `govulncheck` reports GO-2026-4394, GO-2026-6505, and GO-2026-6616 in `go.opentelemetry.io/otel/sdk` v1.29.0; all are fixed by v1.45.0. Upgrading the dependency needs user approval. Steps after `govulncheck` did not run.*
+- [ ] All Phase 2 exits above are met and the full CI pipeline is green. *Status: CI on `main` fails at commit 3b966ce ([run](https://github.com/tmeazell1/marmalade/actions/runs/52587948498)). `govulncheck` reports three reachable vulnerabilities in `go.opentelemetry.io/otel/sdk` v1.29.0. The dependency upgrade was denied and has not been applied; subsequent CI checks remain unverified.*
 - [ ] Read-only evaluation scenarios cover every current tool family and critical failure mode; their baseline and known limitations are documented.
-- [ ] The user has reviewed the privacy/data-flow documentation, telemetry defaults, and any live-model evaluation behavior.
+- [ ] The user has reviewed the privacy/data-flow documentation, telemetry defaults, and any live-model evaluation behavior. *Status: the user signed off on privacy/data flow on 2026-12-29; separate review of telemetry defaults and live-eval behavior is not recorded.*
 - [x] The Go policy boundary proves that only Tier 1 tools execute; all other tiers fail closed. No arbitrary URL, shell, filesystem mutation, or unregistered tool path exists. *Status: the ceiling is fixed at `TierRead` in `tools.New`; `internal/tools/policy_test.go` and the pre-request argument tests pass.*
 - [ ] A Phase 3 action inventory names the exact endpoint and payload, expected impact, preconditions, idempotency, rate limit, approval rule, verification method, timeout/retry behavior, and recovery/rollback limitation for each proposed action.
 - [ ] The first write action is tested against a disposable mock stack with a fake model and fault injection. No test points at the user's real media services.
 - [ ] Approval UX, actor identity, approval expiry, cancellation, duplicate submissions, race conditions, and append-only audit storage are designed before implementation; chat text or model output alone never counts as approval.
-- [ ] The user explicitly approves starting Phase 3. Passing this checklist does not itself authorize a production action or broaden access.
+- [x] The user explicitly approves starting Phase 3. *Status: the user requested Phase 3 pre-work on 2026-12-29; design and disposable-test preparation only. This does not authorize implementation of live write calls or a production action.*
 
 **Non-goals for Phase 2:** write tools, automatic repair, family/remote access, changing credentials or global service configuration, delete/cleanup operations, arbitrary shell or filesystem actions, and unreviewed external telemetry.
 
 ### Phase 3 — Safe admin actions and approvals
 
-**Recommendation:** finish the remaining Phase 2 gates, then start with **one
+**Recommendation:** complete the remaining pre-write gates, then start with **one
 admin-approved action on one existing item**, not a general-purpose write API
 or family access. Design and disposable-mock work can happen while preparing
 the gate; no live media-service mutation is authorized by this plan. Keep the
-current Tier 1 policy ceiling until the gate is met and the user explicitly
-approves starting Phase 3. A later live rollout needs a separate explicit
+current Tier 1 policy ceiling until the pre-write gate is met and the user
+separately approves live write implementation. A later live rollout needs a separate explicit
 approval for the exact action and target.
 
 The recorded audit is a useful baseline, not a repair queue: findings can
@@ -460,8 +466,8 @@ into a bulk or automatic repair.
 
 #### 3.0 Finish the prerequisite gate
 
-- [ ] Finish the unchecked Phase 2 quality, telemetry, reliability, privacy,
-  billing-comparison, and CI items above. Review the baseline's measurement
+- [ ] Finish or explicitly resolve the unchecked Phase 2 quality, telemetry,
+  privacy, and CI items above before live write implementation. Review the baseline's measurement
   limits; do not infer a production error rate or proven timeout behavior from
   a run with none observed.
 - [ ] Have the user review [docs/data-flow.md](docs/data-flow.md), telemetry
@@ -472,7 +478,8 @@ into a bulk or automatic repair.
   cancellation, race handling, and audit design before implementing the action.
   Test the first write only against disposable services with a fake model and
   fault injection. User approval to start Phase 3 does not authorize a live
-  request by itself.
+  request by itself. *Initial design: [docs/phase3-prework.md](docs/phase3-prework.md);
+  contract and implementation decisions remain unverified.*
 
 #### 3.1 Select and specify the first action
 
