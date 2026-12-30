@@ -2,7 +2,9 @@ package chat
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -10,21 +12,55 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
+	"github.com/tmeazell1/marmalade/internal/approval"
+	"github.com/tmeazell1/marmalade/internal/clients/jellyfin"
+	"github.com/tmeazell1/marmalade/internal/clients/sonarr"
+	"github.com/tmeazell1/marmalade/internal/httpclient"
+	"github.com/tmeazell1/marmalade/internal/store"
 	"github.com/tmeazell1/marmalade/internal/tools"
 )
 
 type Web struct {
-	session Session
-	host    string
-	token   string
-	page    *template.Template
-	auth    *auth
+	session    Session
+	host       string
+	token      string
+	page       *template.Template
+	auth       *auth
+	approvals  *store.Store
+	jellyfin   *jellyfin.Client
+	sonarr     *sonarr.Client
+	redact     func(string) string
+	family     *FamilyWeb
+	liveItemID string
 }
+
+// NewWebWithSeriesAddPreview attaches read-only series preparation before serving.
+func NewWebWithSeriesAddPreview(web *Web, client *sonarr.Client, redact func(string) string) (*Web, error) {
+	if web == nil || client == nil || redact == nil {
+		return nil, fmt.Errorf("series preview dependencies are required")
+	}
+	configured := *web
+	configured.sonarr = client
+	configured.redact = redact
+	return &configured, nil
+}
+
+var (
+	errPreviewServer = errors.New("could not read Jellyfin server")
+	errPreviewItem   = errors.New("could not read exact Jellyfin item")
+)
 
 // NewWeb only accepts a loopback listener address, with the exact host checked on requests.
 // Chat requires signing in with password.
 func NewWeb(session Session, addr net.Addr, password string) (*Web, error) {
+	return NewWebWithApprovals(session, addr, password, nil, nil)
+}
+
+// NewWebWithApprovals attaches the Phase 3 isolated approval store and read-only
+// Jellyfin client. Both remain optional for existing chat deployments.
+func NewWebWithApprovals(session Session, addr net.Addr, password string, approvals *store.Store, jellyfinClient *jellyfin.Client) (*Web, error) {
 	host, port, err := net.SplitHostPort(addr.String())
 	if err != nil || host != "127.0.0.1" || port == "" || session == nil {
 		return nil, fmt.Errorf("web chat requires an IPv4 loopback listener and session")
@@ -40,13 +76,59 @@ func NewWeb(session Session, addr net.Addr, password string) (*Web, error) {
 	if err != nil {
 		return nil, fmt.Errorf("could not initialize web page: %w", err)
 	}
-	return &Web{session: session, host: addr.String(), token: token, page: page, auth: newAuth(password)}, nil
+	return &Web{
+		session: session, host: addr.String(), token: token, page: page,
+		auth: newAuth(password), approvals: approvals, jellyfin: jellyfinClient,
+	}, nil
+}
+
+// NewWebWithFamily attaches a separately authenticated, loopback-only family
+// handler. Admin sessions, cookies, routes, and approvals remain independent.
+func NewWebWithFamily(session Session, addr net.Addr, password string, approvals *store.Store, jellyfinClient *jellyfin.Client, family *FamilyWeb) (*Web, error) {
+	web, err := NewWebWithApprovals(session, addr, password, approvals, jellyfinClient)
+	if err != nil {
+		return nil, err
+	}
+	if family == nil || family.auth == nil || family.host != addr.String() {
+		return nil, fmt.Errorf("family web chat is required")
+	}
+	for _, familyPassword := range family.auth.passwords {
+		if familyPassword == web.auth.password {
+			return nil, fmt.Errorf("family and admin passwords must be distinct")
+		}
+	}
+	web.family = family
+	return web, nil
+}
+
+// NewWebWithLiveTarget adds an exact one-item live-dispatch authorization.
+// It does not enable the store kill switch or bypass preview/approval checks.
+func NewWebWithLiveTarget(session Session, addr net.Addr, password string, approvals *store.Store, jellyfinClient *jellyfin.Client, liveItemID string) (*Web, error) {
+	liveItemID, err := approval.CanonicalJellyfinID(liveItemID)
+	if err != nil {
+		return nil, fmt.Errorf("invalid live target")
+	}
+	web, err := NewWebWithApprovals(session, addr, password, approvals, jellyfinClient)
+	if err != nil {
+		return nil, err
+	}
+	web.liveItemID = liveItemID
+	return web, nil
+}
+
+func (w *Web) matchesLiveTarget(itemID string) bool {
+	canonical, err := approval.CanonicalJellyfinID(itemID)
+	return err == nil && w.liveItemID != "" && canonical == w.liveItemID
 }
 
 func (w *Web) ServeHTTP(out http.ResponseWriter, req *http.Request) {
 	host, _, err := net.SplitHostPort(req.RemoteAddr)
 	if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() || req.Host != w.host {
 		http.Error(out, "Forbidden", http.StatusForbidden)
+		return
+	}
+	if w.family != nil && (req.URL.Path == "/family" || strings.HasPrefix(req.URL.Path, "/family/")) {
+		w.family.ServeHTTP(out, req)
 		return
 	}
 	out.Header().Set("Cache-Control", "no-store")
@@ -94,7 +176,13 @@ func (w *Web) ServeHTTP(out http.ResponseWriter, req *http.Request) {
 		w.auth.logout(req)
 		http.SetCookie(out, newCookie("", -1))
 		writeJSON(out, http.StatusOK, map[string]string{"status": "signed out"})
+	case "/api/series-add/options", "/api/series-add/preview":
+		w.handleSeriesAddPreview(out, req)
 	default:
+		if strings.HasPrefix(req.URL.Path, "/api/approval/") {
+			w.handleApproval(out, req)
+			return
+		}
 		http.NotFound(out, req)
 	}
 }
@@ -150,6 +238,279 @@ func (w *Web) handleChat(out http.ResponseWriter, req *http.Request) {
 	writeJSON(out, http.StatusOK, map[string]any{"answer": answer, "tools": traces})
 }
 
+func (w *Web) exactEpisodePreview(ctx context.Context, itemID string) (approval.EpisodeRefreshPreview, string, string, error) {
+	if w.jellyfin == nil {
+		return approval.EpisodeRefreshPreview{}, "", "", errors.New("jellyfin approval client not configured")
+	}
+	server, err := w.jellyfin.SystemInfo(ctx)
+	if err != nil {
+		return approval.EpisodeRefreshPreview{}, "", "", errPreviewServer
+	}
+	item, err := w.jellyfin.Item(ctx, itemID)
+	if err != nil {
+		return approval.EpisodeRefreshPreview{}, "", "", errPreviewItem
+	}
+	season := 0
+	presentSeason := item.SeasonNumber != nil
+	if presentSeason {
+		season = *item.SeasonNumber
+	}
+	episode := 0
+	presentEpisode := item.EpisodeNumber != nil
+	if presentEpisode {
+		episode = *item.EpisodeNumber
+	}
+	preview, targetRef, err := approval.BuildEpisodeRefreshPreview(
+		approval.ServerIdentity{ID: server.ID, Name: server.ServerName, Version: server.Version},
+		approval.EpisodeIdentity{
+			ID: item.ID, Name: item.Name, Type: item.Type, SeriesID: item.SeriesID,
+			SeasonNumber: season, EpisodeNumber: episode,
+			PresentSeason: presentSeason, PresentEpisode: presentEpisode,
+		})
+	if err != nil {
+		return approval.EpisodeRefreshPreview{}, "", "", err
+	}
+	raw, err := json.Marshal(preview)
+	if err != nil {
+		return approval.EpisodeRefreshPreview{}, "", "", errors.New("could not encode preview")
+	}
+	return preview, targetRef, string(raw), nil
+}
+
+func (w *Web) handleApproval(out http.ResponseWriter, req *http.Request) {
+	if w.approvals == nil {
+		writeJSON(out, http.StatusServiceUnavailable, map[string]string{"error": "approval storage unavailable"})
+		return
+	}
+	sessionRef := w.auth.sessionRef(req)
+	if sessionRef == "" {
+		writeJSON(out, http.StatusUnauthorized, map[string]string{"error": "sign in required"})
+		return
+	}
+	switch req.URL.Path {
+	case "/api/approval/propose":
+		var input struct {
+			ItemID string `json:"item_id"`
+		}
+		if !decodeBody(out, req, &input) {
+			return
+		}
+		if w.liveItemID != "" && !w.matchesLiveTarget(input.ItemID) {
+			writeJSON(out, http.StatusForbidden, map[string]string{"error": "live dispatch is authorized only for the exact target"})
+			return
+		}
+		preview, targetRef, previewJSON, err := w.exactEpisodePreview(req.Context(), input.ItemID)
+		if err != nil {
+			message := "could not build exact preview"
+			switch {
+			case errors.Is(err, errPreviewServer):
+				message = "could not read Jellyfin server"
+			case errors.Is(err, errPreviewItem):
+				message = "could not read a unique exact Jellyfin item"
+			case errors.Is(err, approval.ErrUnsupportedVersion):
+				message = "Jellyfin version is unsupported; preview supports versions " + approval.SupportedJellyfinVersion + " and " + approval.PreviewJellyfinVersion
+			case errors.Is(err, approval.ErrInvalidServerIdentity):
+				message = "Jellyfin server identity is missing or invalid"
+			case errors.Is(err, approval.ErrInvalidEpisode):
+				message = "item is not a valid episode with the required details"
+			}
+			writeJSON(out, http.StatusUnprocessableEntity, map[string]string{"error": message})
+			return
+		}
+		id, err := randomToken()
+		if err != nil {
+			writeJSON(out, http.StatusInternalServerError, map[string]string{"error": "could not create proposal"})
+			return
+		}
+		var proposal store.ApprovalProposal
+		err = w.auth.withValid(req, func(check func() (time.Time, bool)) error {
+			created, valid := check()
+			if !valid {
+				return errSessionInvalid
+			}
+			proposal = store.ApprovalProposal{
+				ID: id, Action: store.EpisodeMetadataRefreshAction,
+				TargetRef: targetRef, PreviewJSON: previewJSON,
+				CreatorSessionRef: sessionRef, State: approval.Proposed,
+				CreatedAt: created, ExpiresAt: created.Add(5 * time.Minute),
+			}
+			return w.approvals.CreateProposal(req.Context(), proposal)
+		})
+		if errors.Is(err, errSessionInvalid) {
+			writeJSON(out, http.StatusUnauthorized, map[string]string{"error": "sign in required"})
+			return
+		}
+		if err != nil {
+			writeJSON(out, http.StatusInternalServerError, map[string]string{"error": "could not persist proposal"})
+			return
+		}
+		writeJSON(out, http.StatusOK, map[string]any{
+			"proposal_id": id, "expires_at": proposal.ExpiresAt,
+			"preview": preview,
+		})
+	case "/api/approval/dispatch":
+		var input struct {
+			ProposalID string `json:"proposal_id"`
+			ItemID     string `json:"item_id"`
+		}
+		if !decodeBody(out, req, &input) {
+			return
+		}
+		if !w.matchesLiveTarget(input.ItemID) {
+			writeJSON(out, http.StatusForbidden, map[string]string{"error": "live dispatch is authorized only for the exact target"})
+			return
+		}
+		proposal, err := w.approvals.GetProposal(req.Context(), input.ProposalID)
+		if err != nil {
+			writeJSON(out, http.StatusNotFound, map[string]string{"error": "proposal not found"})
+			return
+		}
+		if proposal.CreatorSessionRef != sessionRef {
+			writeJSON(out, http.StatusForbidden, map[string]string{"error": "proposal belongs to a different session"})
+			return
+		}
+		preview, targetRef, previewJSON, err := w.exactEpisodePreview(req.Context(), input.ItemID)
+		if err != nil || targetRef != proposal.TargetRef || previewJSON != proposal.PreviewJSON ||
+			!time.Now().Before(proposal.ExpiresAt) {
+			writeJSON(out, http.StatusConflict, map[string]string{"error": "preview changed or expired"})
+			return
+		}
+		if preview.Server.Version != approval.SupportedJellyfinVersion {
+			writeJSON(out, http.StatusForbidden, map[string]string{"error": "dispatch is not enabled for this Jellyfin version"})
+			return
+		}
+		liveEnabled, err := w.approvals.LiveActionsEnabled(req.Context())
+		if err != nil {
+			writeJSON(out, http.StatusServiceUnavailable, map[string]string{"error": "could not read live-action state"})
+			return
+		}
+		attemptID, err := randomToken()
+		if err != nil {
+			writeJSON(out, http.StatusInternalServerError, map[string]string{"error": "could not create attempt"})
+			return
+		}
+		evidence := approval.Evidence{
+			AdminSessionValid: true, ExactPreview: true, Unexpired: true,
+			DispatchChecksComplete: true, LiveActionsEnabled: liveEnabled,
+			AllowlistVerified: true, ActorAuthorized: true,
+			RateLimitAvailable: true, AuditAvailable: true,
+		}
+		err = w.auth.withValid(req, func(check func() (time.Time, bool)) error {
+			return w.approvals.ClaimDispatch(req.Context(), proposal.ID, attemptID, sessionRef, evidence, check)
+		})
+		if errors.Is(err, errSessionInvalid) {
+			writeJSON(out, http.StatusUnauthorized, map[string]string{"error": "sign in required"})
+			return
+		}
+		if err != nil {
+			writeJSON(out, http.StatusConflict, map[string]string{"error": "dispatch blocked"})
+			return
+		}
+		status, err := w.jellyfin.RefreshItem(req.Context(), input.ItemID, jellyfin.RefreshOptions{
+			MetadataRefreshMode: "Default", ImageRefreshMode: "None",
+		})
+		if err == nil && status == http.StatusNoContent {
+			if err := w.approvals.TransitionProposal(req.Context(), proposal.ID, attemptID,
+				approval.Accepted, sessionRef, "accepted", approval.Evidence{VerifiedAcceptance: true}, time.Now()); err != nil {
+				writeJSON(out, http.StatusInternalServerError, map[string]string{"error": "response could not be recorded"})
+				return
+			}
+			writeJSON(out, http.StatusOK, map[string]string{"status": "accepted/unconfirmed"})
+			return
+		}
+		var statusErr *httpclient.StatusError
+		if errors.As(err, &statusErr) && statusErr.Code == http.StatusNotFound {
+			if err := w.approvals.TransitionProposal(req.Context(), proposal.ID, attemptID,
+				approval.Failed, sessionRef, "failed", approval.Evidence{DefiniteRejection: true}, time.Now()); err != nil {
+				writeJSON(out, http.StatusInternalServerError, map[string]string{"error": "response could not be recorded"})
+				return
+			}
+			writeJSON(out, http.StatusOK, map[string]string{"status": "failed"})
+			return
+		}
+		if err := w.approvals.TransitionProposal(req.Context(), proposal.ID, attemptID,
+			approval.Unknown, sessionRef, "unknown", approval.Evidence{AmbiguousResponse: true}, time.Now()); err != nil {
+			writeJSON(out, http.StatusInternalServerError, map[string]string{"error": "response could not be recorded"})
+			return
+		}
+		writeJSON(out, http.StatusOK, map[string]string{"status": "unknown"})
+	case "/api/approval/approve", "/api/approval/reject", "/api/approval/cancel":
+		var input struct {
+			ProposalID string `json:"proposal_id"`
+			ItemID     string `json:"item_id"`
+		}
+		if !decodeBody(out, req, &input) {
+			return
+		}
+		if req.URL.Path == "/api/approval/approve" && w.liveItemID != "" && !w.matchesLiveTarget(input.ItemID) {
+			writeJSON(out, http.StatusForbidden, map[string]string{"error": "live dispatch is authorized only for the exact target"})
+			return
+		}
+		proposal, err := w.approvals.GetProposal(req.Context(), input.ProposalID)
+		if err != nil {
+			writeJSON(out, http.StatusNotFound, map[string]string{"error": "proposal not found"})
+			return
+		}
+		if proposal.CreatorSessionRef != sessionRef {
+			writeJSON(out, http.StatusForbidden, map[string]string{"error": "proposal belongs to a different session"})
+			return
+		}
+		if req.URL.Path == "/api/approval/approve" {
+			_, targetRef, previewJSON, err := w.exactEpisodePreview(req.Context(), input.ItemID)
+			if err != nil || targetRef != proposal.TargetRef || previewJSON != proposal.PreviewJSON ||
+				!time.Now().Before(proposal.ExpiresAt) {
+				writeJSON(out, http.StatusConflict, map[string]string{"error": "preview changed or expired"})
+				return
+			}
+			evidence := approval.Evidence{
+				AdminSessionValid: true, ExactPreview: true, Unexpired: true,
+			}
+			err = w.auth.withValid(req, func(check func() (time.Time, bool)) error {
+				now, valid := check()
+				if !valid {
+					return errSessionInvalid
+				}
+				return w.approvals.TransitionProposal(req.Context(), proposal.ID, "", approval.Approved,
+					sessionRef, "approved", evidence, now)
+			})
+			if errors.Is(err, errSessionInvalid) {
+				writeJSON(out, http.StatusUnauthorized, map[string]string{"error": "sign in required"})
+				return
+			}
+			if err != nil {
+				writeJSON(out, http.StatusConflict, map[string]string{"error": "proposal could not be approved"})
+				return
+			}
+			writeJSON(out, http.StatusOK, map[string]string{"status": "approved"})
+			return
+		}
+		to := approval.Rejected
+		outcome := "rejected"
+		if req.URL.Path == "/api/approval/cancel" {
+			to, outcome = approval.Cancelled, "cancelled"
+		}
+		err = w.auth.withValid(req, func(check func() (time.Time, bool)) error {
+			now, valid := check()
+			if !valid {
+				return errSessionInvalid
+			}
+			return w.approvals.TransitionProposal(req.Context(), proposal.ID, "", to,
+				sessionRef, outcome, approval.Evidence{}, now)
+		})
+		if errors.Is(err, errSessionInvalid) {
+			writeJSON(out, http.StatusUnauthorized, map[string]string{"error": "sign in required"})
+			return
+		}
+		if err != nil {
+			writeJSON(out, http.StatusConflict, map[string]string{"error": "proposal could not be changed"})
+			return
+		}
+		writeJSON(out, http.StatusOK, map[string]string{"status": outcome})
+	default:
+		http.NotFound(out, req)
+	}
+}
+
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -160,8 +521,8 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 
 const pageStyle = `{{define "style"}}<style nonce="{{.}}">
 body{font-family:system-ui,sans-serif;max-width:48rem;margin:2rem auto;padding:0 1rem;background:#fffaf2;color:#29221b}
-main{min-height:45vh} .entry{white-space:pre-wrap;overflow-wrap:anywhere;border-bottom:1px solid #ddd;padding:.7rem 0}
-textarea,input{box-sizing:border-box;width:100%;font:inherit;padding:.4rem}textarea{min-height:5rem}button{font:inherit;padding:.5rem 1rem;margin:.5rem .5rem 0 0}
+main{min-height:45vh} .entry,pre{white-space:pre-wrap;overflow-wrap:anywhere} .entry{border-bottom:1px solid #ddd;padding:.7rem 0}
+textarea,input,select{box-sizing:border-box;width:100%;font:inherit;padding:.4rem}input[type=checkbox]{width:auto}textarea{min-height:5rem}button{font:inherit;padding:.5rem 1rem;margin:.5rem .5rem 0 0}
 </style>{{end}}`
 
 const loginPage = `{{define "login"}}<!doctype html>
@@ -178,9 +539,15 @@ signin.onclick=login;password.onkeydown=e=>{if(e.key==="Enter")login()};password
 
 const webPage = `{{define "chat"}}<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Marmalade chat</title>{{template "style" .}}</head><body><h1>Marmalade</h1><p>Read-only admin chat. Selected service data is sent to OpenAI; chat history is stored locally for a limited time.</p>
+<title>Marmalade chat</title>{{template "style" .}}</head><body><h1>Marmalade</h1><p>Chat tools are read-only. Selected service data is sent to OpenAI; chat history is stored locally for a limited time. Series searches may reach external metadata providers through Sonarr. Episode refresh dispatch remains restricted.</p>
 <main id="messages" aria-live="polite"></main><textarea id="input" maxlength="4096" aria-label="Message"></textarea>
 <div><button id="send">Send</button><button id="clear">New conversation</button><button id="logout">Sign out</button></div>
+<section aria-label="Series add preview"><h2>Plan a series addition</h2>
+<p>First ask chat to find a series and its TVDB ID. This is a read-only planning preview; nothing can be added yet. Destination paths are hidden; check the destination ID in Sonarr.</p>
+<button id="seriesSetup">Choose preview settings</button><p id="seriesStatus" role="status"></p></section>
+<section aria-label="Episode refresh"><h2>Preview an episode refresh</h2>
+<label for="approvalItem">Jellyfin episode item ID</label><input id="approvalItem" maxlength="36" autocomplete="off">
+<div><button id="propose">Preview exact episode</button></div><p id="approvalStatus" role="status"></p></section>
 <script nonce="{{.}}">
 const token={{.}},messages=document.getElementById("messages"),input=document.getElementById("input"),send=document.getElementById("send"),clear=document.getElementById("clear"),logout=document.getElementById("logout");
 function add(who,text){const p=document.createElement("div");p.className="entry";p.textContent=who+": "+text;messages.appendChild(p)}
@@ -189,4 +556,27 @@ function showTools(tools){for(const t of tools||[])add("Tool",t.name+(t.source?"
 send.onclick=async()=>{const text=input.value.trim();if(!text)return;input.value="";add("You",text);send.disabled=true;clear.disabled=true;try{const d=await post("/api/chat",{message:text});showTools(d.tools);add("Marmalade",d.answer)}catch(e){showTools(e.tools);if(e.answer)add("Marmalade",e.answer);add("Error",e.message)}finally{send.disabled=false;clear.disabled=false}};
 clear.onclick=async()=>{clear.disabled=true;send.disabled=true;try{await post("/api/reset",{});messages.replaceChildren()}catch(e){add("Error",e.message)}finally{clear.disabled=false;send.disabled=false}};
 logout.onclick=async()=>{try{await post("/api/logout",{});location.reload()}catch(e){add("Error",e.message)}};
+const seriesSetup=document.getElementById("seriesSetup"),seriesStatus=document.getElementById("seriesStatus");
+seriesSetup.onclick=async()=>{seriesSetup.disabled=true;seriesStatus.textContent="";try{const options=await post("/api/series-add/options",{});seriesSettingsCard(options);seriesStatus.textContent="Settings added to the conversation."}catch(e){seriesStatus.textContent=e.message}finally{seriesSetup.disabled=false}};
+function seriesSettingsCard(options){
+  const card=document.createElement("section"),title=document.createElement("strong"),status=document.createElement("p"),button=document.createElement("button");
+  card.className="entry";title.textContent="Series-add planning settings";status.setAttribute("role","status");card.append(title);
+  function field(label,element){const wrapper=document.createElement("p"),caption=document.createElement("label");caption.append(document.createTextNode(label+" "),element);wrapper.appendChild(caption);card.appendChild(wrapper)}
+  function select(label,choices){const element=document.createElement("select"),placeholder=document.createElement("option");placeholder.value="";placeholder.textContent="Choose...";element.appendChild(placeholder);for(const choice of choices){const option=document.createElement("option");option.value=String(choice.id);option.textContent=choice.label;element.appendChild(option)}field(label,element);return element}
+  const id=document.createElement("input");id.type="text";id.inputMode="numeric";id.maxLength=10;field("TVDB ID",id);
+  const profile=select("Quality profile",options.profiles),destination=select("Destination",options.destinations),monitor=select("Monitoring",[{id:"all",label:"All seasons"},{id:"none",label:"No seasons"}]);
+  const search=document.createElement("input");search.type="checkbox";field("Search for missing episodes after adding (may start downloads)",search);
+  button.textContent="Build planning preview";card.append(button,status);messages.appendChild(card);
+  button.onclick=async()=>{const text=id.value.trim(),tvdb=Number(text);if(!/^[1-9][0-9]*$/.test(text)||!Number.isSafeInteger(tvdb)||tvdb>2147483647||!profile.value||!destination.value||!monitor.value){status.textContent="Select a valid TVDB ID, profile, destination, and monitoring option.";return}button.disabled=true;status.textContent="";try{const d=await post("/api/series-add/preview",{tvdb_id:tvdb,profile_id:Number(profile.value),destination_id:Number(destination.value),monitor:monitor.value,search_missing:search.checked});const result=document.createElement("div");result.className="entry";result.textContent="Series-add planning preview (nothing added)\nSeries: "+d.title+" (TVDB "+d.tvdb_id+", "+(d.year||"year unknown")+")\nType: "+d.series_type+"\nKnown seasons: "+(d.known_seasons.length?d.known_seasons.join(", "):"none reported")+"\nQuality profile: "+d.profile.label+"\nDestination: "+d.destination.label+"\nMonitoring: "+d.monitor+"\nSearch for missing episodes: "+(d.search_missing?"yes":"no")+"\n\n"+d.notice;messages.appendChild(result);status.textContent="Planning preview added to the conversation."}catch(e){status.textContent=e.message}finally{button.disabled=false}}
+}
+const approvalItem=document.getElementById("approvalItem"),propose=document.getElementById("propose"),approvalStatus=document.getElementById("approvalStatus");
+function proposalCard(item,d){
+  const card=document.createElement("section"),title=document.createElement("strong"),preview=document.createElement("pre"),status=document.createElement("p"),buttons=document.createElement("div");
+  card.className="entry";title.textContent="Episode refresh proposal";preview.textContent=JSON.stringify(d.preview,null,2);status.setAttribute("role","status");status.textContent="Review the exact preview before approving.";card.append(title,preview,status,buttons);messages.appendChild(card);
+  let state="proposed",busy=false;
+  function render(){buttons.replaceChildren();if(state==="proposed"){button("Approve","approve");button("Reject","reject");button("Cancel","cancel")}else if(state==="approved"){button("Dispatch refresh","dispatch");button("Cancel","cancel")}}
+  function button(label,action){const b=document.createElement("button");b.textContent=label;b.disabled=busy;b.onclick=async()=>{busy=true;render();status.textContent="Working...";try{const result=await post("/api/approval/"+action,{item_id:item,proposal_id:d.proposal_id});state=result.status;status.textContent=result.status==="accepted/unconfirmed"?"Accepted by Jellyfin; completion is not confirmed.":result.status}catch(e){if(action==="dispatch"){state="unknown";status.textContent="Dispatch outcome may be unknown; do not retry. "+e.message}else{status.textContent=e.message}}finally{busy=false;render()}};buttons.appendChild(b)}
+  render()
+}
+propose.onclick=async()=>{const item=approvalItem.value.trim();approvalStatus.textContent="";propose.disabled=true;try{const d=await post("/api/approval/propose",{item_id:item});proposalCard(item,d);approvalStatus.textContent="Preview added to the conversation."}catch(e){approvalStatus.textContent=e.message}finally{propose.disabled=false}};
 </script></body></html>{{end}}`

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tmeazell1/marmalade/internal/approval"
 	"github.com/tmeazell1/marmalade/internal/dbmigrate"
 	"github.com/tmeazell1/marmalade/internal/finding"
 	"github.com/tmeazell1/marmalade/internal/obs"
@@ -25,6 +26,32 @@ const (
 )
 
 type Store struct{ db *sql.DB }
+
+const EpisodeMetadataRefreshAction = approval.EpisodeMetadataRefreshAction
+
+type ApprovalProposal struct {
+	ID                string
+	Action            string
+	TargetRef         string
+	PreviewJSON       string
+	CreatorSessionRef string
+	State             approval.State
+	CreatedAt         time.Time
+	ExpiresAt         time.Time
+}
+
+type ApprovalAuditEvent struct {
+	ID              int64
+	ProposalID      string
+	AttemptID       string
+	EventType       string
+	FromState       approval.State
+	ToState         approval.State
+	ActorSessionRef string
+	TargetRef       string
+	Outcome         string
+	OccurredAt      time.Time
+}
 
 // migrations are append-only. Version 1 is the Phase 1 schema (idempotent so it
 // adopts existing databases); later versions must only add to it.
@@ -72,6 +99,78 @@ var migrations = []dbmigrate.Step{
 		`ALTER TABLE runs ADD COLUMN run_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE runs ADD COLUMN status TEXT NOT NULL DEFAULT ''`,
 	},
+	{
+		`CREATE TABLE approval_proposals (
+			id TEXT PRIMARY KEY,
+			action TEXT NOT NULL,
+			target_ref TEXT NOT NULL,
+			preview_json TEXT NOT NULL,
+			creator_session_ref TEXT NOT NULL,
+			state TEXT NOT NULL,
+			created_at INTEGER NOT NULL,
+			expires_at INTEGER NOT NULL
+		)`,
+		`CREATE TABLE approval_attempts (
+			id TEXT PRIMARY KEY,
+			proposal_id TEXT NOT NULL,
+			server_ref TEXT NOT NULL,
+			state TEXT NOT NULL,
+			created_at INTEGER NOT NULL,
+			FOREIGN KEY(proposal_id) REFERENCES approval_proposals(id)
+		)`,
+		`CREATE TABLE approval_audit (
+			id INTEGER PRIMARY KEY,
+			proposal_id TEXT NOT NULL,
+			attempt_id TEXT,
+			event_type TEXT NOT NULL,
+			from_state TEXT NOT NULL,
+			to_state TEXT NOT NULL,
+			actor_session_ref TEXT NOT NULL,
+			target_ref TEXT NOT NULL,
+			outcome TEXT NOT NULL,
+			occurred_at INTEGER NOT NULL
+		)`,
+		`CREATE INDEX approval_audit_proposal ON approval_audit(proposal_id, id)`,
+		`CREATE INDEX approval_attempts_proposal ON approval_attempts(proposal_id, id)`,
+	},
+	{
+		`CREATE TABLE approval_settings (
+			key TEXT PRIMARY KEY,
+			value INTEGER NOT NULL CHECK(value IN (0, 1)),
+			updated_at INTEGER NOT NULL
+		)`,
+		`INSERT INTO approval_settings(key, value, updated_at) VALUES ('live_actions_enabled', 0, 0)`,
+	},
+	{
+		`CREATE TABLE IF NOT EXISTS family_conversations (
+			id TEXT PRIMARY KEY,
+			user_id TEXT NOT NULL,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS family_exchanges (
+			id INTEGER PRIMARY KEY,
+			user_id TEXT NOT NULL,
+			conversation TEXT NOT NULL,
+			created_at INTEGER NOT NULL,
+			question TEXT NOT NULL,
+			answer TEXT NOT NULL,
+			tools TEXT NOT NULL,
+			FOREIGN KEY(conversation) REFERENCES family_conversations(id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS family_exchanges_user_conversation
+			ON family_exchanges(user_id, conversation, created_at)`,
+		`CREATE INDEX IF NOT EXISTS family_conversations_user
+			ON family_conversations(user_id, updated_at)`,
+	},
+	{
+		`CREATE TABLE approval_rollout_authorization (
+			id INTEGER PRIMARY KEY CHECK(id = 1),
+			item_id TEXT NOT NULL,
+			consumed INTEGER NOT NULL DEFAULT 0 CHECK(consumed IN (0, 1)),
+			created_at INTEGER NOT NULL
+		)`,
+	},
 }
 
 func Open(path string) (*Store, error) {
@@ -110,6 +209,476 @@ func Open(path string) (*Store, error) {
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+func validApprovalOutcome(outcome string) bool {
+	switch outcome {
+	case "proposed", "approved", "rejected", "cancelled", "expired",
+		"dispatch_claimed", "accepted", "failed", "unknown",
+		"unknown_on_restart", "verified":
+		return true
+	default:
+		return false
+	}
+}
+
+func boundedApprovalRef(value string) bool {
+	return value != "" && len(value) <= 256 && !strings.ContainsAny(value, "\r\n")
+}
+
+// CreateProposal persists an exact proposed action and its append-only
+// creation audit event in one transaction. It does not enable dispatch.
+func (s *Store) CreateProposal(ctx context.Context, proposal ApprovalProposal) error {
+	if proposal.ID == "" || len(proposal.ID) > 128 ||
+		proposal.Action != EpisodeMetadataRefreshAction ||
+		!boundedApprovalRef(proposal.TargetRef) ||
+		!boundedApprovalRef(proposal.CreatorSessionRef) ||
+		!json.Valid([]byte(proposal.PreviewJSON)) ||
+		proposal.CreatedAt.IsZero() ||
+		!proposal.ExpiresAt.After(proposal.CreatedAt) ||
+		proposal.State != approval.Proposed {
+		return fmt.Errorf("invalid approval proposal")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("could not begin proposal persistence: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO approval_proposals
+		(id, action, target_ref, preview_json, creator_session_ref, state, created_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		proposal.ID, proposal.Action, proposal.TargetRef, proposal.PreviewJSON,
+		proposal.CreatorSessionRef, string(proposal.State),
+		proposal.CreatedAt.UnixMilli(), proposal.ExpiresAt.UnixMilli()); err != nil {
+		return fmt.Errorf("could not save approval proposal: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO approval_audit
+		(proposal_id, attempt_id, event_type, from_state, to_state, actor_session_ref, target_ref, outcome, occurred_at)
+		VALUES (?, '', 'proposal_created', '', ?, ?, ?, 'proposed', ?)`,
+		proposal.ID, string(proposal.State), proposal.CreatorSessionRef,
+		proposal.TargetRef, proposal.CreatedAt.UnixMilli()); err != nil {
+		return fmt.Errorf("could not save proposal audit event: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("could not commit approval proposal: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) GetProposal(ctx context.Context, id string) (ApprovalProposal, error) {
+	var proposal ApprovalProposal
+	var state string
+	var createdAt, expiresAt int64
+	err := s.db.QueryRowContext(ctx, `SELECT id, action, target_ref, preview_json,
+		creator_session_ref, state, created_at, expires_at
+		FROM approval_proposals WHERE id = ?`, id).
+		Scan(&proposal.ID, &proposal.Action, &proposal.TargetRef, &proposal.PreviewJSON,
+			&proposal.CreatorSessionRef, &state, &createdAt, &expiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ApprovalProposal{}, fmt.Errorf("approval proposal not found")
+	}
+	if err != nil {
+		return ApprovalProposal{}, fmt.Errorf("could not read approval proposal: %w", err)
+	}
+	proposal.State = approval.State(state)
+	proposal.CreatedAt = time.UnixMilli(createdAt)
+	proposal.ExpiresAt = time.UnixMilli(expiresAt)
+	return proposal, nil
+}
+
+// ApprovalAuditEvents returns the append-only application audit trail for a
+// proposal. It is read-only; database administrators remain outside this API.
+func (s *Store) ApprovalAuditEvents(ctx context.Context, id string) ([]ApprovalAuditEvent, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, proposal_id, attempt_id,
+		event_type, from_state, to_state, actor_session_ref, target_ref, outcome, occurred_at
+		FROM approval_audit WHERE proposal_id = ? ORDER BY id`, id)
+	if err != nil {
+		return nil, fmt.Errorf("could not read approval audit: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var events []ApprovalAuditEvent
+	for rows.Next() {
+		var event ApprovalAuditEvent
+		var fromState, toState string
+		var occurredAt int64
+		if err := rows.Scan(&event.ID, &event.ProposalID, &event.AttemptID,
+			&event.EventType, &fromState, &toState, &event.ActorSessionRef,
+			&event.TargetRef, &event.Outcome, &occurredAt); err != nil {
+			return nil, fmt.Errorf("could not read approval audit event: %w", err)
+		}
+		event.FromState = approval.State(fromState)
+		event.ToState = approval.State(toState)
+		event.OccurredAt = time.UnixMilli(occurredAt)
+		events = append(events, event)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("could not enumerate approval audit: %w", err)
+	}
+	return events, nil
+}
+
+func (s *Store) LiveActionsEnabled(ctx context.Context) (bool, error) {
+	var value int
+	if err := s.db.QueryRowContext(ctx, `SELECT value FROM approval_settings
+		WHERE key = 'live_actions_enabled'`).Scan(&value); err != nil {
+		return false, fmt.Errorf("could not read live-action kill switch: %w", err)
+	}
+	return value == 1, nil
+}
+
+// SetLiveActionsEnabled changes only the isolated live-action gate. Turning it
+// off expires pending proposal states and never changes an already claimed
+// dispatch outcome; no network operation is performed here.
+func (s *Store) SetLiveActionsEnabled(ctx context.Context, enabled bool, now time.Time) error {
+	if enabled {
+		return fmt.Errorf("live actions require a bound one-attempt authorization")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("could not begin kill-switch update: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.ExecContext(ctx, `UPDATE approval_settings SET value = ?, updated_at = ?
+		WHERE key = 'live_actions_enabled'`, 0, now.UnixMilli())
+	if err != nil {
+		return fmt.Errorf("could not update live-action kill switch: %w", err)
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("could not verify live-action kill switch update: %w", err)
+	}
+	if changed != 1 {
+		return fmt.Errorf("live-action kill switch is missing")
+	}
+	if !enabled {
+		rows, err := tx.QueryContext(ctx, `SELECT id, target_ref, state FROM approval_proposals
+			WHERE state IN (?, ?)`, string(approval.Proposed), string(approval.Approved))
+		if err != nil {
+			return fmt.Errorf("could not find pending approval proposals: %w", err)
+		}
+		type pending struct {
+			id, targetRef, state string
+		}
+		var proposals []pending
+		for rows.Next() {
+			var item pending
+			if err := rows.Scan(&item.id, &item.targetRef, &item.state); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("could not read pending approval proposal: %w", err)
+			}
+			proposals = append(proposals, item)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("could not close pending approval proposals: %w", err)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("could not enumerate pending approval proposals: %w", err)
+		}
+		for _, item := range proposals {
+			result, err := tx.ExecContext(ctx, `UPDATE approval_proposals SET state = ? WHERE id = ? AND state = ?`,
+				string(approval.Expired), item.id, item.state)
+			if err != nil {
+				return fmt.Errorf("could not invalidate pending approval: %w", err)
+			}
+			changed, err := result.RowsAffected()
+			if err != nil || changed != 1 {
+				return fmt.Errorf("pending approval changed concurrently")
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO approval_audit
+				(proposal_id, attempt_id, event_type, from_state, to_state, actor_session_ref, target_ref, outcome, occurred_at)
+				VALUES (?, '', 'kill_switch', ?, ?, 'system', ?, 'expired', ?)`,
+				item.id, item.state, string(approval.Expired), item.targetRef, now.UnixMilli()); err != nil {
+				return fmt.Errorf("could not save kill-switch audit: %w", err)
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+// EnableLiveTarget binds this rollout to one item and at most one claim.
+func (s *Store) EnableLiveTarget(ctx context.Context, itemID string, now time.Time) error {
+	itemID, err := approval.CanonicalJellyfinID(itemID)
+	if err != nil || now.IsZero() {
+		return fmt.Errorf("invalid live target authorization")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("could not begin live target authorization: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var existing string
+	var consumed int
+	err = tx.QueryRowContext(ctx, `SELECT item_id, consumed FROM approval_rollout_authorization WHERE id = 1`).Scan(&existing, &consumed)
+	if errors.Is(err, sql.ErrNoRows) {
+		var attempts int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM approval_attempts`).Scan(&attempts); err != nil {
+			return fmt.Errorf("could not check existing dispatch attempts: %w", err)
+		}
+		if attempts != 0 {
+			return fmt.Errorf("existing dispatch attempts require manual review")
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO approval_rollout_authorization(id, item_id, consumed, created_at)
+			VALUES (1, ?, 0, ?)`, itemID, now.UnixMilli()); err != nil {
+			return fmt.Errorf("could not bind live target: %w", err)
+		}
+	} else if err != nil {
+		return fmt.Errorf("could not read live target authorization: %w", err)
+	} else if existing != itemID || consumed != 0 {
+		return fmt.Errorf("live target authorization is different or already consumed")
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE approval_settings SET value = 1, updated_at = ?
+		WHERE key = 'live_actions_enabled'`, now.UnixMilli())
+	if err != nil {
+		return fmt.Errorf("could not enable live target: %w", err)
+	}
+	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+		return fmt.Errorf("live-action kill switch is missing")
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("could not commit live target authorization: %w", err)
+	}
+	return nil
+}
+
+// TransitionProposal validates the lifecycle edge and evidence, then updates
+// current state and appends an audit event atomically.
+func (s *Store) TransitionProposal(ctx context.Context, id, attemptID string, to approval.State,
+	actorSessionRef, outcome string, evidence approval.Evidence, now time.Time) error {
+	if !boundedApprovalRef(actorSessionRef) || !validApprovalOutcome(outcome) {
+		return fmt.Errorf("invalid approval transition")
+	}
+	if attemptID != "" && !boundedApprovalRef(attemptID) {
+		return fmt.Errorf("invalid approval attempt")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("could not begin approval transition: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var state, targetRef, creator string
+	var expiresAt int64
+	if err := tx.QueryRowContext(ctx, `SELECT state, target_ref, creator_session_ref, expires_at
+		FROM approval_proposals WHERE id = ?`, id).Scan(&state, &targetRef, &creator, &expiresAt); errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("approval proposal not found")
+	} else if err != nil {
+		return fmt.Errorf("could not read approval proposal: %w", err)
+	}
+	from := approval.State(state)
+	if (to == approval.Approved || to == approval.Rejected || to == approval.Cancelled) && actorSessionRef != creator {
+		return fmt.Errorf("proposal change requires the creator session")
+	}
+	evidence.Unexpired = now.Before(time.UnixMilli(expiresAt))
+	if err := approval.ValidateEvidence(from, to, evidence); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE approval_proposals SET state = ? WHERE id = ? AND state = ?`,
+		string(to), id, state)
+	if err != nil {
+		return fmt.Errorf("could not update approval proposal: %w", err)
+	}
+	changed, err := result.RowsAffected()
+	if err != nil || changed != 1 {
+		return fmt.Errorf("approval proposal changed concurrently")
+	}
+	if attemptID != "" {
+		attemptResult, err := tx.ExecContext(ctx, `UPDATE approval_attempts SET state = ? WHERE id = ? AND proposal_id = ?`,
+			string(to), attemptID, id)
+		if err != nil {
+			return fmt.Errorf("could not update dispatch attempt: %w", err)
+		}
+		attemptChanged, err := attemptResult.RowsAffected()
+		if err != nil || attemptChanged != 1 {
+			return fmt.Errorf("approval attempt changed concurrently")
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO approval_audit
+		(proposal_id, attempt_id, event_type, from_state, to_state, actor_session_ref, target_ref, outcome, occurred_at)
+		VALUES (?, ?, 'proposal_transition', ?, ?, ?, ?, ?, ?)`,
+		id, attemptID, state, string(to), actorSessionRef, targetRef, outcome, now.UnixMilli()); err != nil {
+		return fmt.Errorf("could not save approval transition audit: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("could not commit approval transition: %w", err)
+	}
+	return nil
+}
+
+// ClaimDispatch atomically moves an approved proposal to dispatching and
+// creates the attempt and audit record. No network operation belongs here.
+func (s *Store) ClaimDispatch(ctx context.Context, id, attemptID,
+	actorSessionRef string, evidence approval.Evidence, authorize func() (time.Time, bool)) error {
+	if !boundedApprovalRef(attemptID) || !boundedApprovalRef(actorSessionRef) || authorize == nil {
+		return fmt.Errorf("invalid dispatch claim")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("could not begin dispatch claim: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	now, valid := authorize()
+	if !valid {
+		return fmt.Errorf("dispatch session is no longer authorized")
+	}
+	var liveEnabled int
+	if err := tx.QueryRowContext(ctx, `SELECT value FROM approval_settings
+		WHERE key = 'live_actions_enabled'`).Scan(&liveEnabled); err != nil {
+		return fmt.Errorf("could not read live-action kill switch: %w", err)
+	}
+	if liveEnabled != 1 {
+		return fmt.Errorf("live actions are disabled")
+	}
+	var targetRef, creator string
+	var expiresAt int64
+	if err := tx.QueryRowContext(ctx, `SELECT target_ref, creator_session_ref, expires_at FROM approval_proposals
+		WHERE id = ? AND state = ?`, id, string(approval.Approved)).
+		Scan(&targetRef, &creator, &expiresAt); errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("approval proposal is not approved")
+	} else if err != nil {
+		return fmt.Errorf("could not read approval proposal: %w", err)
+	}
+	if creator != actorSessionRef {
+		return fmt.Errorf("dispatch requires the approving session")
+	}
+	serverRef, itemID, err := approval.EpisodeTargetReferences(targetRef)
+	if err != nil {
+		return fmt.Errorf("invalid dispatch target")
+	}
+	var authorizedItem string
+	var consumed int
+	if err := tx.QueryRowContext(ctx, `SELECT item_id, consumed FROM approval_rollout_authorization WHERE id = 1`).
+		Scan(&authorizedItem, &consumed); errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("live target authorization is missing")
+	} else if err != nil {
+		return fmt.Errorf("could not read live target authorization: %w", err)
+	}
+	if authorizedItem != itemID || consumed != 0 {
+		return fmt.Errorf("live target authorization is different or already consumed")
+	}
+	// Older attempts used the full episode reference as their server reference.
+	serverMatch := `(lower(replace(server_ref, '-', '')) = ? OR
+		lower(replace(server_ref, '-', '')) LIKE ? || ':episode:%')`
+	var inFlight int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM approval_attempts WHERE `+serverMatch+`
+		AND state IN (?, ?, ?)`,
+		serverRef, serverRef, string(approval.Dispatching), string(approval.Accepted), string(approval.Unknown)).
+		Scan(&inFlight); err != nil {
+		return fmt.Errorf("could not check dispatch concurrency: %w", err)
+	}
+	if inFlight != 0 {
+		return fmt.Errorf("dispatch already in flight for server")
+	}
+	var recent int
+	cutoff := now.Add(-10 * time.Minute).UnixMilli()
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM approval_attempts WHERE `+serverMatch+`
+		AND created_at >= ?`, serverRef, serverRef, cutoff).Scan(&recent); err != nil {
+		return fmt.Errorf("could not check dispatch rate limit: %w", err)
+	}
+	if recent != 0 {
+		return fmt.Errorf("dispatch rate limit exceeded for server")
+	}
+	var previous int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM approval_attempts`).Scan(&previous); err != nil {
+		return fmt.Errorf("could not check prior dispatch attempts: %w", err)
+	}
+	if previous != 0 {
+		return fmt.Errorf("previous dispatch attempts require manual review")
+	}
+	now, valid = authorize()
+	if !valid {
+		return fmt.Errorf("dispatch session is no longer authorized")
+	}
+	evidence.Unexpired = now.Before(time.UnixMilli(expiresAt))
+	if err := approval.ValidateEvidence(approval.Approved, approval.Dispatching, evidence); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE approval_proposals SET state = ? WHERE id = ? AND state = ?`,
+		string(approval.Dispatching), id, string(approval.Approved))
+	if err != nil {
+		return fmt.Errorf("could not claim approval proposal: %w", err)
+	}
+	changed, err := result.RowsAffected()
+	if err != nil || changed != 1 {
+		return fmt.Errorf("approval proposal changed concurrently")
+	}
+	result, err = tx.ExecContext(ctx, `UPDATE approval_rollout_authorization SET consumed = 1
+		WHERE id = 1 AND item_id = ? AND consumed = 0`, itemID)
+	if err != nil {
+		return fmt.Errorf("could not consume live target authorization: %w", err)
+	}
+	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+		return fmt.Errorf("live target authorization changed concurrently")
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO approval_attempts
+		(id, proposal_id, server_ref, state, created_at) VALUES (?, ?, ?, ?, ?)`,
+		attemptID, id, serverRef, string(approval.Dispatching), now.UnixMilli()); err != nil {
+		return fmt.Errorf("could not persist dispatch attempt: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO approval_audit
+		(proposal_id, attempt_id, event_type, from_state, to_state, actor_session_ref, target_ref, outcome, occurred_at)
+		VALUES (?, ?, 'dispatch_claim', ?, ?, ?, ?, 'dispatch_claimed', ?)`,
+		id, attemptID, string(approval.Approved), string(approval.Dispatching),
+		actorSessionRef, targetRef, now.UnixMilli()); err != nil {
+		return fmt.Errorf("could not save dispatch claim audit: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("could not commit dispatch claim: %w", err)
+	}
+	return nil
+}
+
+// RecoverDispatching conservatively marks every persisted dispatch attempt as
+// unknown after restart. It never resends or automatically reconciles.
+func (s *Store) RecoverDispatching(ctx context.Context, now time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("could not begin dispatch recovery: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `SELECT a.id, a.proposal_id, p.target_ref
+		FROM approval_attempts a JOIN approval_proposals p ON p.id = a.proposal_id
+		WHERE a.state = ? AND p.state = ?`,
+		string(approval.Dispatching), string(approval.Dispatching))
+	if err != nil {
+		return fmt.Errorf("could not find interrupted dispatches: %w", err)
+	}
+	type interrupted struct {
+		attemptID  string
+		proposalID string
+		targetRef  string
+	}
+	var attempts []interrupted
+	for rows.Next() {
+		var item interrupted
+		if err := rows.Scan(&item.attemptID, &item.proposalID, &item.targetRef); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("could not read interrupted dispatch: %w", err)
+		}
+		attempts = append(attempts, item)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("could not close interrupted dispatches: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("could not enumerate interrupted dispatches: %w", err)
+	}
+	for _, item := range attempts {
+		if _, err := tx.ExecContext(ctx, `UPDATE approval_attempts SET state = ? WHERE id = ? AND state = ?`,
+			string(approval.Unknown), item.attemptID, string(approval.Dispatching)); err != nil {
+			return fmt.Errorf("could not mark dispatch attempt unknown: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE approval_proposals SET state = ? WHERE id = ? AND state = ?`,
+			string(approval.Unknown), item.proposalID, string(approval.Dispatching)); err != nil {
+			return fmt.Errorf("could not mark proposal unknown: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO approval_audit
+			(proposal_id, attempt_id, event_type, from_state, to_state, actor_session_ref, target_ref, outcome, occurred_at)
+			VALUES (?, ?, 'startup_recovery', ?, ?, 'system', ?, 'unknown_on_restart', ?)`,
+			item.proposalID, item.attemptID, string(approval.Dispatching),
+			string(approval.Unknown), item.targetRef, now.UnixMilli()); err != nil {
+			return fmt.Errorf("could not save startup recovery audit: %w", err)
+		}
+	}
+	return tx.Commit()
+}
 
 // Since records a progress sample and returns when the value last changed. The timer
 // restarts when samples are further apart than maxGap, since progress was not observed.
@@ -347,6 +916,94 @@ func (s *Store) PurgeHistory(ctx context.Context, now time.Time, days int) error
 	}
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM exchanges WHERE created_at <= ?`, cutoff); err != nil {
 		return fmt.Errorf("could not purge chat history: %w", err)
+	}
+	return nil
+}
+
+func validFamilyIdentity(value string) bool {
+	return value != "" && len(value) <= 128 && !strings.ContainsAny(value, "\r\n")
+}
+
+// SaveFamilyExchange stores a family turn only under an explicit user and conversation.
+// The caller must redact service/model secrets before persistence.
+func (s *Store) SaveFamilyExchange(ctx context.Context, userID, conversation, question, answer, tools string, now time.Time) error {
+	if !validFamilyIdentity(userID) || !validFamilyIdentity(conversation) {
+		return fmt.Errorf("invalid family conversation")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("could not begin family chat persistence: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	millis := now.UnixMilli()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO family_conversations(id, user_id, created_at, updated_at)
+		VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at
+		WHERE family_conversations.user_id=excluded.user_id`,
+		conversation, userID, millis, millis); err != nil {
+		return fmt.Errorf("could not save family conversation: %w", err)
+	}
+	var owner string
+	if err := tx.QueryRowContext(ctx, `SELECT user_id FROM family_conversations WHERE id=?`, conversation).Scan(&owner); err != nil {
+		return fmt.Errorf("could not verify family conversation")
+	}
+	if owner != userID {
+		return fmt.Errorf("family conversation belongs to another user")
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO family_exchanges
+		(user_id, conversation, created_at, question, answer, tools) VALUES (?, ?, ?, ?, ?, ?)`,
+		userID, conversation, millis, question, answer, tools); err != nil {
+		return fmt.Errorf("could not save family chat history: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("could not commit family chat persistence: %w", err)
+	}
+	return nil
+}
+
+// DeleteFamilyConversation deletes one user's conversation and all of its exchanges.
+func (s *Store) DeleteFamilyConversation(ctx context.Context, userID, conversation string) error {
+	if !validFamilyIdentity(userID) || !validFamilyIdentity(conversation) {
+		return fmt.Errorf("invalid family conversation")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("could not begin family chat deletion: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.ExecContext(ctx, `DELETE FROM family_exchanges WHERE user_id=? AND conversation=?`, userID, conversation)
+	if err != nil {
+		return fmt.Errorf("could not delete family chat history: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM family_conversations WHERE id=? AND user_id=?`, conversation, userID); err != nil {
+		return fmt.Errorf("could not delete family conversation: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("could not commit family chat deletion: %w", err)
+	}
+	return nil
+}
+
+// PurgeFamilyHistory deletes family exchanges older than the retention period.
+func (s *Store) PurgeFamilyHistory(ctx context.Context, now time.Time, days int) error {
+	cutoff := now.AddDate(0, 0, -days).UnixMilli()
+	if days == 0 {
+		cutoff = 1<<63 - 1
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("could not begin family history purge: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM family_exchanges WHERE created_at<=?`, cutoff); err != nil {
+		return fmt.Errorf("could not purge family chat history: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM family_conversations
+		WHERE NOT EXISTS (SELECT 1 FROM family_exchanges WHERE family_exchanges.conversation=family_conversations.id)`,
+	); err != nil {
+		return fmt.Errorf("could not purge family conversations: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("could not commit family history purge: %w", err)
 	}
 	return nil
 }

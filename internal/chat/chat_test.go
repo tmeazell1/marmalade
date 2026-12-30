@@ -2,7 +2,9 @@ package chat
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +14,10 @@ import (
 	"time"
 
 	"github.com/tmeazell1/marmalade/internal/agent"
+	"github.com/tmeazell1/marmalade/internal/clients/jellyfin"
+	"github.com/tmeazell1/marmalade/internal/config"
+	"github.com/tmeazell1/marmalade/internal/httpclient"
+	"github.com/tmeazell1/marmalade/internal/store"
 	"github.com/tmeazell1/marmalade/internal/tools"
 )
 
@@ -23,7 +29,7 @@ type fakeSession struct {
 
 func (s *fakeSession) AskWithTrace(_ context.Context, role tools.Role, text string) (string, []agent.ToolTrace, error) {
 	s.calls++
-	if role != tools.Admin {
+	if role != tools.Admin && role != tools.Family {
 		return "", nil, errors.New("wrong role")
 	}
 	if s.fail {
@@ -259,5 +265,120 @@ func TestWebPageAndInvalidInput(t *testing.T) {
 	}
 	if _, err := NewWeb(session, &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8787}, "short"); err == nil {
 		t.Fatal("short password accepted")
+	}
+}
+
+func TestLiveTargetAuthorizationRejectsOtherItem(t *testing.T) {
+	session := &fakeSession{}
+	approvals, err := store.Open(t.TempDir() + "\\state.sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = approvals.Close() }()
+	web, err := NewWebWithLiveTarget(
+		session,
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8787},
+		testPassword,
+		approvals,
+		nil,
+		"ed00ecc33b1546e1a07bc9fa40b58f08",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := signIn(t, web)
+	for _, path := range []string{"/api/approval/propose", "/api/approval/dispatch", "/api/approval/approve"} {
+		body := `{"item_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
+		if path == "/api/approval/dispatch" {
+			body = `{"item_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","proposal_id":"p"}`
+		}
+		rec := post(web, path, body, cookie)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s accepted an item outside exact live authorization: %d", path, rec.Code)
+		}
+	}
+}
+
+func TestProposalUIDoesNotSendProposalIDDuringCreation(t *testing.T) {
+	approvals, err := store.Open(t.TempDir() + "\\state.sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = approvals.Close() }()
+	web, err := NewWebWithApprovals(&fakeSession{}, &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8787}, testPassword, approvals, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := signIn(t, web)
+	rec := post(web, "/api/approval/propose", `{"item_id":"ed00ecc33b1546e1a07bc9fa40b58f08","proposal_id":"unexpected"}`, cookie)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid request") {
+		t.Fatalf("proposal creation accepted unknown JSON field: %d %s", rec.Code, rec.Body.String())
+	}
+	page := httptest.NewRequest("GET", "http://127.0.0.1:8787/", nil)
+	page.RemoteAddr = "127.0.0.1:1234"
+	page.AddCookie(cookie)
+	pageRec := httptest.NewRecorder()
+	web.ServeHTTP(pageRec, page)
+	if !strings.Contains(pageRec.Body.String(), `post("/api/approval/propose",{item_id:item})`) {
+		t.Fatal("proposal UI did not use the fixed request shape")
+	}
+}
+
+func TestProposalPreviewUsesSingleVerifiedItemRead(t *testing.T) {
+	const id = "12345678123412341234123456789abc"
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("preview sent non-GET request: %s", r.Method)
+			http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
+			return
+		}
+		switch r.URL.Path {
+		case "/System/Info":
+			_, _ = fmt.Fprint(w, `{"Id":"99999999999999999999999999999999","ServerName":"Synthetic","Version":"10.10.7"}`)
+		case "/Items":
+			requests++
+			if r.URL.Query().Get("Ids") != id {
+				t.Error("item lookup did not filter by exact ID")
+			}
+			_, _ = fmt.Fprintf(w, `{"Items":[{"Id":"%s","Name":"Synthetic episode","Type":"Episode","SeriesId":"abcdefababcdefabcdefabcdefabcdef","ParentIndexNumber":2,"IndexNumber":3}],"TotalRecordCount":1,"StartIndex":0}`, id)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, err := jellyfin.New(config.Service{URL: server.URL, APIKey: "fake-key"}, httpclient.New(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	approvals, err := store.Open(t.TempDir() + "\\state.sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = approvals.Close() }()
+	web, err := NewWebWithApprovals(&fakeSession{}, &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8787}, testPassword, approvals, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := post(web, "/api/approval/propose", `{"item_id":"`+id+`"}`, signIn(t, web))
+	if rec.Code != http.StatusOK || requests != 1 {
+		t.Fatalf("preview failed: status=%d reads=%d body=%s", rec.Code, requests, rec.Body.String())
+	}
+	var response struct {
+		ProposalID string          `json:"proposal_id"`
+		Preview    json.RawMessage `json:"preview"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	proposal, err := approvals.GetProposal(context.Background(), response.ProposalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(response.Preview) != proposal.PreviewJSON {
+		t.Fatal("returned preview differs from stored approval snapshot")
+	}
+	if strings.Contains(string(response.Preview), `"recursive"`) {
+		t.Fatal("preview claims an unsupported refresh query parameter")
 	}
 }

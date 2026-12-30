@@ -136,7 +136,7 @@ return an error rather than truncated data.
 
 The read-only registry provides service health, download queues, failed
 downloads, missing episodes, disk status, ID-based library comparison, indexer
-status, title search, and episode listings. Calls are restricted to the admin role and
+status, title search, series-catalog lookup, and episode listings. Calls are restricted to the admin role and
 return bounded, timestamped results with pagination or scan-completeness
 information. Chat can also answer general questions and provide manual
 troubleshooting guidance without calling a tool. Claims about the actual
@@ -154,6 +154,17 @@ episodes; Sonarr reports which episodes have files, while Jellyfin reports
 non-missing library episodes. These are service-reported states, not filesystem
 or playback checks.
 
+For a series someone wants to add, chat can ask Sonarr's external catalog for
+candidates and check their TVDB IDs against Sonarr's current list. Sonarr may
+send the search title to an external metadata provider. A missing match does
+not prove that no duplicate exists; a failed or incomplete check is reported
+as unknown. In the loopback web UI, **Choose preview settings** lets you enter
+the selected TVDB ID and choose a quality profile, destination ID, monitoring,
+and whether a future add should search for missing episodes. It shows a
+read-only planning preview in the conversation. Destination paths are hidden;
+verify the ID in Sonarr. This preview is not an approval and cannot add a
+series or establish that media is available.
+
 Set a positive `OPENAI_MONTHLY_BUDGET_USD` and the existing OpenAI key in
 your process environment. `OPENAI_MODEL` is optional and defaults to
 `gpt-6-luna`; other models are rejected until they have an approved budget
@@ -170,8 +181,8 @@ Web chat listens only at `http://127.0.0.1:8787`; use Ctrl+C to stop it.
 `serve` requires `MARMALADE_WEB_PASSWORD` (at least 12 characters). Sessions
 last 12 hours, end when the server restarts, and five wrong passwords lock
 sign-in for a minute. The connection is plain HTTP on loopback: do not expose
-or forward it to other machines; remote or family access needs TLS and
-per-user accounts first. Chat displays each executed tool's name, source,
+or forward it to other machines; remote or household access needs reviewed
+authentication, secure transport, and deployment controls first. Chat displays each executed tool's name, source,
 status, and duration, including failures; arguments and raw results are not
 displayed. A completed tool call may still report that an individual service
 was unavailable.

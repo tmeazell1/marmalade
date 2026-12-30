@@ -190,6 +190,101 @@ func TestJellyfinEndpointsAndPagination(t *testing.T) {
 	}
 }
 
+func TestJellyfinExactItemAndRefreshContract(t *testing.T) {
+	const itemID = "12345678-1234-1234-1234-123456789abc"
+	var refreshCalls int
+	_, service := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != `MediaBrowser Token="fake-key"` {
+			t.Error("incorrect Jellyfin authentication")
+		}
+		switch r.URL.Path {
+		case "/base/Items":
+			if r.Method != http.MethodGet {
+				t.Error("exact item lookup was not GET")
+			}
+			q := r.URL.Query()
+			if q.Get("Ids") != itemID || q.Get("Recursive") != "true" || q.Get("Limit") != "2" || q.Has("Fields") {
+				t.Errorf("incorrect exact-item query: %v", q)
+			}
+			_, _ = fmt.Fprintf(w, `{"Items":[{"Id":"%s","Name":"Synthetic","Type":"Episode","SeriesId":"abcdefab-abcd-abcd-abcd-abcdefabcdef","SeriesName":"Fixture Series","ParentIndexNumber":2,"IndexNumber":3}],"TotalRecordCount":1,"StartIndex":0}`, itemID)
+		case "/base/Items/" + itemID + "/Refresh":
+			refreshCalls++
+			if r.Method != http.MethodPost {
+				t.Error("refresh was not POST")
+			}
+			q := r.URL.Query()
+			if q.Get("metadataRefreshMode") != "Default" ||
+				q.Get("imageRefreshMode") != "None" ||
+				q.Get("replaceAllMetadata") != "false" ||
+				q.Get("replaceAllImages") != "false" ||
+				q.Get("regenerateTrickplay") != "false" {
+				t.Errorf("incorrect refresh query: %v", q)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	client, err := jellyfin.New(service, httpclient.New(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, err := client.Item(context.Background(), itemID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item.Type != "Episode" || item.SeriesName != "Fixture Series" ||
+		item.SeasonNumber == nil || *item.SeasonNumber != 2 ||
+		item.EpisodeNumber == nil || *item.EpisodeNumber != 3 {
+		t.Fatalf("unexpected exact item: %+v", item)
+	}
+	options := jellyfin.RefreshOptions{
+		MetadataRefreshMode: "Default", ImageRefreshMode: "None",
+	}
+	if status, err := client.RefreshItem(context.Background(), itemID, options); err != nil || status != http.StatusNoContent {
+		t.Fatal(err)
+	}
+	if refreshCalls != 1 {
+		t.Fatalf("refresh calls = %d", refreshCalls)
+	}
+	if _, err := client.RefreshItem(context.Background(), itemID, jellyfin.RefreshOptions{
+		MetadataRefreshMode: "Default", ImageRefreshMode: "All",
+	}); err == nil {
+		t.Fatal("unsupported refresh options were accepted")
+	}
+}
+
+func TestJellyfinExactItemRejectsUnverifiedResults(t *testing.T) {
+	const id = "12345678-1234-1234-1234-123456789abc"
+	for _, tc := range []struct {
+		name string
+		body string
+		ok   bool
+	}{
+		{"equivalent ID", `{"Items":[{"Id":"12345678123412341234123456789ABC","Type":"Episode"}],"TotalRecordCount":1,"StartIndex":0}`, true},
+		{"missing", `{"Items":[],"TotalRecordCount":0,"StartIndex":0}`, false},
+		{"wrong ID", `{"Items":[{"Id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","Type":"Episode"}],"TotalRecordCount":1,"StartIndex":0}`, false},
+		{"multiple", `{"Items":[{"Id":"12345678123412341234123456789abc","Type":"Episode"},{"Id":"12345678123412341234123456789abc","Type":"Episode"}],"TotalRecordCount":2,"StartIndex":0}`, false},
+		{"mismatched total", `{"Items":[{"Id":"12345678123412341234123456789abc","Type":"Episode"}],"TotalRecordCount":2,"StartIndex":0}`, false},
+		{"missing total", `{"Items":[{"Id":"12345678123412341234123456789abc","Type":"Episode"}]}`, false},
+		{"wrong offset", `{"Items":[{"Id":"12345678123412341234123456789abc","Type":"Episode"}],"TotalRecordCount":1,"StartIndex":1}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, service := testServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprint(w, tc.body)
+			})
+			client, err := jellyfin.New(service, httpclient.New(nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.Item(context.Background(), id)
+			if (err == nil) != tc.ok {
+				t.Fatalf("lookup error = %v, want success %t", err, tc.ok)
+			}
+		})
+	}
+}
+
 func TestSABnzbdEndpointsAndErrors(t *testing.T) {
 	var fail atomic.Bool
 	_, service := testServer(t, func(w http.ResponseWriter, r *http.Request) {

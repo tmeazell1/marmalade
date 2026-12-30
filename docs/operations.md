@@ -44,6 +44,17 @@ coverage, not a guarantee that every bounded text field is untruncated or that
 the changing services provided a consistent snapshot. An unsupported outcome
 can include an HTTP 404, which may instead mean a requested item was missing.
 
+Series-catalog lookup can send the searched title through Sonarr to an external
+metadata provider. Its candidates do not add or request a series. A missing
+TVDB-ID match is not proof that no duplicate exists; failed or incomplete
+Sonarr checks are reported as unknown. The loopback UI can build a separate
+planning preview for an explicitly selected TVDB ID, quality profile,
+destination ID, monitoring mode, and search choice. It re-reads those settings
+and checks Sonarr's series list, but a missing TVDB match does not prove there
+is no duplicate. Destination paths are hidden; confirm the destination ID in
+Sonarr. This preview is not an approval, may become stale, and cannot add or
+request a series.
+
 The audit summary counts findings and incomplete check error reports, and
 lists services with observed HTTP retries or timeouts during that run. Error
 reports can include repeated scopes and do not count checks skipped because a

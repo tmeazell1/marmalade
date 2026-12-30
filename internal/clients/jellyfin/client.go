@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -36,6 +38,7 @@ type Item struct {
 	Path          string            `json:"Path"`
 	ProviderIDs   map[string]string `json:"ProviderIds"`
 	SeriesID      string            `json:"SeriesId"`
+	SeriesName    string            `json:"SeriesName"`
 	SeasonNumber  *int              `json:"ParentIndexNumber"`
 	EpisodeNumber *int              `json:"IndexNumber"`
 	// EpisodeNumberEnd is set for multi-episode files, such as S01E01-E02.
@@ -46,6 +49,12 @@ type Page struct {
 	Items            []Item `json:"Items"`
 	TotalRecordCount int    `json:"TotalRecordCount"`
 	StartIndex       int    `json:"StartIndex"`
+}
+
+var itemIDPattern = regexp.MustCompile(`^(?:[0-9A-Fa-f]{32}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$`)
+
+func validItemID(id string) bool {
+	return itemIDPattern.MatchString(id)
 }
 
 func (p *Page) UnmarshalJSON(data []byte) error {
@@ -73,6 +82,58 @@ func (c *Client) SystemInfo(ctx context.Context) (SystemInfo, error) {
 		return result, fmt.Errorf("invalid system information response")
 	}
 	return result, nil
+}
+
+// Item returns one exact existing Jellyfin item using a read-only GET.
+func (c *Client) Item(ctx context.Context, itemID string) (Item, error) {
+	var result Item
+	if !validItemID(itemID) {
+		return result, fmt.Errorf("invalid Jellyfin item ID")
+	}
+	query := url.Values{"Ids": {itemID}, "Recursive": {"true"}, "Limit": {"2"}}
+	var page Page
+	if err := c.api.GetJSON(ctx, "/Items", query, &page); err != nil {
+		return result, err
+	}
+	if page.TotalRecordCount != 1 || len(page.Items) != 1 || page.StartIndex != 0 {
+		return result, fmt.Errorf("exact Jellyfin item not uniquely found")
+	}
+	result = page.Items[0]
+	normalized := func(id string) string { return strings.ToLower(strings.ReplaceAll(id, "-", "")) }
+	if !validItemID(result.ID) || normalized(result.ID) != normalized(itemID) || result.Type == "" {
+		return result, fmt.Errorf("invalid exact Jellyfin item response")
+	}
+	return result, nil
+}
+
+type RefreshOptions struct {
+	MetadataRefreshMode string
+	ImageRefreshMode    string
+	ReplaceAllMetadata  bool
+	ReplaceAllImages    bool
+	RegenerateTrickplay bool
+}
+
+// RefreshItem sends the narrowly scoped metadata refresh POST. It does not
+// retry and returns errors for definite and ambiguous outcomes to the caller.
+func (c *Client) RefreshItem(ctx context.Context, itemID string, options RefreshOptions) (int, error) {
+	if !validItemID(itemID) ||
+		options.MetadataRefreshMode != "Default" ||
+		options.ImageRefreshMode != "None" ||
+		options.ReplaceAllMetadata ||
+		options.ReplaceAllImages ||
+		options.RegenerateTrickplay {
+		return 0, fmt.Errorf("invalid Jellyfin refresh proposal")
+	}
+	query := url.Values{
+		"metadataRefreshMode": {options.MetadataRefreshMode},
+		"imageRefreshMode":    {options.ImageRefreshMode},
+		"replaceAllMetadata":  {"false"},
+		"replaceAllImages":    {"false"},
+		"regenerateTrickplay": {"false"},
+	}
+	status, _, err := c.api.PostStatus(ctx, "/Items/"+itemID+"/Refresh", query, nil)
+	return status, err
 }
 
 func (c *Client) Items(ctx context.Context, start, limit int) (Page, error) {

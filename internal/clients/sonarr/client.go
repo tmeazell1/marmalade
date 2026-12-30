@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/tmeazell1/marmalade/internal/clients/api"
 	"github.com/tmeazell1/marmalade/internal/clients/arr"
@@ -63,10 +66,72 @@ type Episode struct {
 	AirDate       string `json:"airDate"`
 }
 
+type QualityProfile struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+}
+
+type RootFolder struct {
+	ID         int    `json:"id"`
+	Path       string `json:"path"`
+	Accessible *bool  `json:"accessible"`
+}
+
+type SeriesAddCandidate struct {
+	Title      string `json:"title"`
+	TVDBID     int    `json:"tvdbId"`
+	Year       int    `json:"year"`
+	SeriesType string `json:"seriesType"`
+	Seasons    []struct {
+		Number *int `json:"seasonNumber"`
+	} `json:"seasons"`
+}
+
 func (c *Client) Series(ctx context.Context) ([]Series, error) {
 	var result []Series
 	err := c.api.GetJSON(ctx, "/api/v3/series", nil, &result)
 	return result, err
+}
+
+// LookupSeries asks Sonarr's external catalog for candidates; it does not add them.
+func (c *Client) LookupSeries(ctx context.Context, title string) ([]Series, error) {
+	title = strings.TrimSpace(title)
+	if title == "" || !utf8.ValidString(title) || utf8.RuneCountInString(title) > 128 ||
+		strings.IndexFunc(title, unicode.IsControl) >= 0 {
+		return nil, fmt.Errorf("invalid series title")
+	}
+	var result []Series
+	if err := c.api.GetJSON(ctx, "/api/v3/series/lookup", url.Values{"term": {title}}, &result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (c *Client) LookupSeriesByTVDBID(ctx context.Context, id int) ([]SeriesAddCandidate, error) {
+	if id <= 0 {
+		return nil, fmt.Errorf("TVDB ID must be positive")
+	}
+	var result []SeriesAddCandidate
+	if err := c.api.GetJSON(ctx, "/api/v3/series/lookup", url.Values{"term": {"tvdb:" + strconv.Itoa(id)}}, &result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (c *Client) QualityProfiles(ctx context.Context) ([]QualityProfile, error) {
+	var result []QualityProfile
+	if err := c.api.GetJSON(ctx, "/api/v3/qualityprofile", nil, &result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (c *Client) RootFolders(ctx context.Context) ([]RootFolder, error) {
+	var result []RootFolder
+	if err := c.api.GetJSON(ctx, "/api/v3/rootfolder", nil, &result); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func (c *Client) Episodes(ctx context.Context, seriesID int) ([]Episode, error) {

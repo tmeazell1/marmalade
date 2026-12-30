@@ -21,6 +21,90 @@ const (
 
 var ErrInvalidTransition = errors.New("invalid approval state transition")
 
+var (
+	ErrMissingAdminSession = errors.New("valid admin session required")
+	ErrPreviewMismatch     = errors.New("proposal preview mismatch")
+	ErrExpiredProposal     = errors.New("proposal expired")
+	ErrIncompleteChecks    = errors.New("dispatch preconditions incomplete")
+	ErrUnverifiedOutcome   = errors.New("response outcome not verified")
+	ErrMissingVerification = errors.New("authoritative completion signal missing")
+)
+
+// Evidence contains only the deterministic facts needed to authorize a
+// lifecycle decision. It never receives credentials or model output.
+type Evidence struct {
+	AdminSessionValid      bool
+	ExactPreview           bool
+	Unexpired              bool
+	DispatchChecksComplete bool
+	LiveActionsEnabled     bool
+	AllowlistVerified      bool
+	ActorAuthorized        bool
+	RateLimitAvailable     bool
+	AuditAvailable         bool
+	VerifiedAcceptance     bool
+	DefiniteRejection      bool
+	AmbiguousResponse      bool
+	AuthoritativeVerified  bool
+}
+
+// ValidateEvidence applies evidence required by sensitive state transitions.
+// The existing ValidateTransition deliberately remains evidence-free for
+// lifecycle-only callers.
+func ValidateEvidence(from, to State, evidence Evidence) error {
+	if err := ValidateTransition(from, to); err != nil {
+		return err
+	}
+	switch from {
+	case Proposed:
+		if to == Approved {
+			if !evidence.AdminSessionValid {
+				return ErrMissingAdminSession
+			}
+			if !evidence.ExactPreview {
+				return ErrPreviewMismatch
+			}
+			if !evidence.Unexpired {
+				return ErrExpiredProposal
+			}
+		}
+	case Approved:
+		if to == Dispatching {
+			if !evidence.AdminSessionValid || !evidence.ExactPreview {
+				return ErrPreviewMismatch
+			}
+			if !evidence.Unexpired {
+				return ErrExpiredProposal
+			}
+			if !evidence.DispatchChecksComplete || !evidence.LiveActionsEnabled ||
+				!evidence.AllowlistVerified || !evidence.ActorAuthorized ||
+				!evidence.RateLimitAvailable || !evidence.AuditAvailable {
+				return ErrIncompleteChecks
+			}
+		}
+	case Dispatching:
+		switch to {
+		case Accepted:
+			if !evidence.VerifiedAcceptance {
+				return ErrUnverifiedOutcome
+			}
+		case Failed:
+			if !evidence.DefiniteRejection {
+				return ErrUnverifiedOutcome
+			}
+		case Unknown:
+			if !evidence.AmbiguousResponse {
+				return ErrUnverifiedOutcome
+			}
+		}
+	case Accepted, Unknown:
+		if to == Verified && !evidence.AuthoritativeVerified {
+			return ErrMissingVerification
+		}
+	}
+	return nil
+}
+
 // ValidateTransition checks only the lifecycle edge. It does not authorize an
 // action, verify evidence, persist a transition, or synchronize callers.
 func ValidateTransition(from, to State) error {

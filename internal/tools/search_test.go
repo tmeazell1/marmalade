@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/tmeazell1/marmalade/internal/clients/jellyfin"
@@ -80,6 +81,143 @@ func TestSearchTitlesAcrossServices(t *testing.T) {
 
 type searchData struct {
 	Sources []searchResult `json:"sources"`
+}
+
+func TestLookupSeriesCandidatesIsReadOnlyAndBoundsResults(t *testing.T) {
+	registry := testRegistry(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet {
+			t.Errorf("unexpected write: %s", req.Method)
+			http.Error(w, "unexpected write", http.StatusMethodNotAllowed)
+			return
+		}
+		switch req.URL.Path {
+		case "/sonarr/api/v3/series/lookup":
+			if req.URL.Query().Get("term") != "Fixture & Series" || len(req.URL.Query()) != 1 {
+				t.Errorf("incorrect lookup query: %v", req.URL.Query())
+			}
+			items := make([]map[string]any, 21)
+			for i := range items {
+				items[i] = map[string]any{"title": fmt.Sprintf("Fixture %d fake-sonarr-key", i), "tvdbId": i + 1, "year": 2020, "path": "/private/path"}
+			}
+			_ = json.NewEncoder(w).Encode(items)
+		case "/sonarr/api/v3/series":
+			_, _ = fmt.Fprint(w, `[{"id":10,"title":"Existing","tvdbId":1,"path":"/private/path"}]`)
+		default:
+			http.NotFound(w, req)
+		}
+	})
+	for _, tc := range []struct {
+		page       int
+		count      int
+		more       bool
+		firstState string
+	}{
+		{1, 20, true, "present"},
+		{2, 1, false, "not_listed_by_tvdb_id"},
+	} {
+		raw, err := registry.Execute(context.Background(), Admin, "lookup_series_candidates",
+			json.RawMessage(fmt.Sprintf(`{"title":"Fixture & Series","page":%d}`, tc.page)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			Status obs.Status `json:"status"`
+			Data   struct {
+				Total          int               `json:"total"`
+				HasMore        bool              `json:"has_more"`
+				DuplicateCheck string            `json:"duplicate_check"`
+				Items          []seriesCandidate `json:"items"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &result); err != nil {
+			t.Fatal(err)
+		}
+		if result.Status != obs.Partial || result.Data.Total != 21 || result.Data.HasMore != tc.more ||
+			result.Data.DuplicateCheck != "complete" || len(result.Data.Items) != tc.count ||
+			result.Data.Items[0].InSonarr != tc.firstState {
+			t.Fatalf("unexpected result: %s", raw)
+		}
+		if strings.Contains(string(raw), "fake-sonarr-key") || strings.Contains(string(raw), "/private/path") {
+			t.Fatalf("lookup leaked service data: %s", raw)
+		}
+	}
+}
+
+func TestLookupSeriesCandidatesReportsUnknownDuplicates(t *testing.T) {
+	for _, tc := range []struct {
+		name, seriesBody, wantCheck, first string
+		status                             int
+	}{
+		{"missing external id", `[{"id":1,"title":"Existing","tvdbId":42},{"id":2,"title":"Unknown"}]`, "incomplete", "present", http.StatusOK},
+		{"missing local id", `[{"title":"Existing","tvdbId":42}]`, "incomplete", "unknown", http.StatusOK},
+		{"service failure", `{"private":"fake-sonarr-key /private/path"}`, "unavailable", "unknown", http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := testRegistry(t, func(w http.ResponseWriter, req *http.Request) {
+				switch req.URL.Path {
+				case "/sonarr/api/v3/series/lookup":
+					_, _ = fmt.Fprint(w, `[{"title":"One","tvdbId":42},{"title":"Two","tvdbId":43}]`)
+				case "/sonarr/api/v3/series":
+					w.WriteHeader(tc.status)
+					_, _ = fmt.Fprint(w, tc.seriesBody)
+				default:
+					http.NotFound(w, req)
+				}
+			})
+			raw, err := registry.Execute(context.Background(), Admin, "lookup_series_candidates", json.RawMessage(`{"title":"One","page":1}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var result struct {
+				Status obs.Status `json:"status"`
+				Data   struct {
+					DuplicateCheck string            `json:"duplicate_check"`
+					Items          []seriesCandidate `json:"items"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(raw, &result); err != nil {
+				t.Fatal(err)
+			}
+			if result.Status != obs.Partial || result.Data.DuplicateCheck != tc.wantCheck ||
+				len(result.Data.Items) != 2 || result.Data.Items[0].InSonarr != tc.first ||
+				result.Data.Items[1].InSonarr != "unknown" {
+				t.Fatalf("uncertainty was not reported: %s", raw)
+			}
+			if strings.Contains(string(raw), "fake-sonarr-key") || strings.Contains(string(raw), "/private/path") {
+				t.Fatalf("service error leaked data: %s", raw)
+			}
+		})
+	}
+}
+
+func TestLookupSeriesCandidatesRejectsBadInputAndCatalog(t *testing.T) {
+	var requests atomic.Int32
+	registry := testRegistry(t, func(w http.ResponseWriter, req *http.Request) {
+		requests.Add(1)
+		if req.Method != http.MethodGet || req.URL.Path != "/sonarr/api/v3/series/lookup" {
+			t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
+		}
+		_, _ = fmt.Fprint(w, `[{"title":"Synthetic","tvdbId":0}]`)
+	})
+	for _, args := range []string{
+		`{"title":"!!!","page":1}`,
+		`{"title":"Synthetic\nother","page":1}`,
+		`{"title":"Synthetic","page":0}`,
+		`{"title":"Synthetic","page":1,"extra":true}`,
+	} {
+		if _, err := registry.Execute(context.Background(), Admin, "lookup_series_candidates", json.RawMessage(args)); err == nil {
+			t.Fatalf("accepted invalid arguments: %s", args)
+		}
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("invalid input reached service %d times", requests.Load())
+	}
+	if _, err := registry.Execute(context.Background(), Admin, "lookup_series_candidates", json.RawMessage(`{"title":"Synthetic","page":1}`)); err == nil || requests.Load() != 1 {
+		t.Fatalf("invalid catalog was accepted: %v; requests=%d", err, requests.Load())
+	}
+	if _, err := registry.Execute(context.Background(), Family, "lookup_series_candidates", json.RawMessage(`{"title":"Synthetic","page":1}`)); err == nil || requests.Load() != 1 {
+		t.Fatal("family prototype unexpectedly gained access to the admin tool")
+	}
 }
 
 func TestSearchTitlesReportsPartialPagesAndServiceErrors(t *testing.T) {

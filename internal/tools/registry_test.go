@@ -104,8 +104,8 @@ func TestReadTools(t *testing.T) {
 		{"get_series_episodes", `{"series_id":3,"page":1}`, `"has_file":true`},
 		{"get_jellyfin_episodes", `{"series_id":"fake1","page":1}`, `"episode":2`},
 	}
-	if len(registry.Definitions(Admin)) != 11 {
-		t.Fatal("expected eleven registered read-only tools")
+	if len(registry.Definitions(Admin)) != 12 {
+		t.Fatal("expected twelve registered read-only tools")
 	}
 	for _, tc := range cases {
 		t.Run(tc.name+tc.args, func(t *testing.T) {
@@ -140,6 +140,7 @@ func TestPolicyAndArgumentsFailBeforeRequests(t *testing.T) {
 		{Admin, "compare_library_item", `{"media_type":"movie","external_id":-1}`},
 		{Admin, "get_missing_media", `{"page":` + strings.Repeat("1", 5000) + `}`},
 	}
+
 	for _, tc := range cases {
 		if _, err := registry.Execute(context.Background(), tc.role, tc.name, json.RawMessage(tc.args)); err == nil {
 			t.Errorf("accepted invalid %s request", tc.name)
@@ -147,6 +148,37 @@ func TestPolicyAndArgumentsFailBeforeRequests(t *testing.T) {
 	}
 	if calls.Load() != 0 || len(registry.Definitions("viewer")) != 0 {
 		t.Fatal("invalid or unauthorized request reached service")
+	}
+}
+
+func TestFamilyRoleUsesOnlyMinimalReadOnlyAllowlist(t *testing.T) {
+	registry := testRegistry(t, func(http.ResponseWriter, *http.Request) {})
+	if err := registry.add(TierRead, map[string]entry{
+		"check_family_title": {
+			definition: Definition{Name: "check_family_title"},
+			run: func(context.Context, json.RawMessage) (any, error) {
+				t.Error("family reached the admin registry")
+				return nil, nil
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if definitions := registry.Definitions(Family); len(definitions) != 0 {
+		t.Fatalf("admin registry exposed family tools: %+v", definitions)
+	}
+	if _, err := registry.Execute(WithFamilyUser(context.Background(), "alice"), Family, "check_family_title", json.RawMessage(`{"title":"x"}`)); err == nil {
+		t.Fatal("family role executed a same-named tool from the admin registry")
+	}
+	for _, name := range []string{
+		"get_service_health", "get_download_queue", "get_failed_downloads",
+		"get_missing_media", "get_disk_status", "get_indexer_status",
+		"get_series_episodes", "search_titles", "get_jellyfin_episodes",
+		"get_season_episodes", "compare_library_item",
+	} {
+		if _, err := registry.Execute(context.Background(), Family, name, json.RawMessage(`{}`)); err == nil {
+			t.Fatalf("family role executed excluded tool %q", name)
+		}
 	}
 }
 

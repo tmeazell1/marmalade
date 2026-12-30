@@ -27,7 +27,14 @@ const (
 
 type Role string
 
-const Admin Role = "admin"
+const (
+	Admin  Role = "admin"
+	Family Role = "family"
+)
+
+var familyAllowlist = map[string]bool{
+	"check_family_title": true,
+}
 
 type Definition struct {
 	Name        string          `json:"name"`
@@ -49,6 +56,8 @@ type Registry struct {
 	qbittorrent *qbittorrent.Client
 	redact      func(string) string
 	entries     map[string]registered
+	familyOnly  bool
+	familyUsers map[string]bool
 	// ceiling is the highest permission tier that may be listed or executed.
 	ceiling Tier
 }
@@ -87,13 +96,24 @@ func New(cfg config.Config, http *httpclient.Client) (*Registry, error) {
 // Redact removes configured secret values before sending text to the model.
 func (r *Registry) Redact(text string) string { return r.redact(text) }
 
+// IsFamilyCatalog reports whether the registry is restricted to curated family data.
+func (r *Registry) IsFamilyCatalog() bool { return r.familyOnly }
+
+// HasFamilyUser reports whether a family identity has an explicit catalog.
+func (r *Registry) HasFamilyUser(userID string) bool {
+	return r.familyOnly && r.familyUsers[userID]
+}
+
 func (r *Registry) Definitions(role Role) []Definition {
-	if role != Admin {
+	if (role != Admin && role != Family) || (role == Family) != r.familyOnly {
 		return nil
 	}
 	result := make([]Definition, 0, len(r.entries))
 	for _, tool := range r.entries {
 		if !r.permitted(tool) {
+			continue
+		}
+		if role == Family && !familyAllowlist[tool.definition.Name] {
 			continue
 		}
 		def := tool.definition
@@ -106,7 +126,10 @@ func (r *Registry) Definitions(role Role) []Definition {
 
 // Execute enforces the role and input/output limits independently of the model.
 func (r *Registry) Execute(ctx context.Context, role Role, name string, args json.RawMessage) (json.RawMessage, error) {
-	if role != Admin {
+	if (role != Admin && role != Family) || (role == Family) != r.familyOnly {
+		return nil, fmt.Errorf("tool access denied")
+	}
+	if role == Family && !familyAllowlist[name] {
 		return nil, fmt.Errorf("tool access denied")
 	}
 	tool, ok := r.entries[name]

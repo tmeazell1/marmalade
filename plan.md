@@ -5,7 +5,20 @@
 
 ## 1. Vision: an agentic media-operations assistant
 
-The goal is an **LLM-powered chatbot that can investigate and manage your media stack through well-defined, testable tools**. The agent should reason across Sonarr, Radarr, Jellyfin, Prowlarr, SABnzbd, and qBittorrent, explain what it finds, and eventually carry out approved repairs.
+The goal is **one household chat that can answer media questions and carry out
+approved actions** through well-defined, testable tools. A household member
+should be able to ask about availability, add a series or movie, request
+episodes for an existing series, or refresh metadata in the same conversation.
+The agent should reason across Sonarr, Radarr, Jellyfin, Prowlarr, SABnzbd,
+and qBittorrent, explain what it finds, and report action outcomes honestly.
+
+**Product direction (2026-12-29):** the user corrected the earlier
+family-read-only design. Family members are intended to use the same chat and
+the same approved media actions as the owner; separate admin/family roles and a
+separate request UI are not product requirements. Authentication, safe
+deployment, privacy, and deterministic action authorization still apply.
+This is a roadmap decision, not a claim that the capabilities exist today or
+permission to dispatch a new live action.
 
 The LLM is a core product feature and the primary user interface—not an optional add-on. Deterministic tools remain the foundation: they fetch facts, perform comparisons, validate inputs, enforce permissions, execute actions, and verify outcomes. The model chooses which tools to call and communicates findings in natural language; it does not get direct access to credentials, arbitrary shell, or unrestricted APIs.
 
@@ -53,7 +66,7 @@ Suggested Go libraries (keep deps small):
 ## 3. Architecture
 
 ```
- Family ───► Marmalade chat UI (web, mobile-friendly; CLI for development)
+ Household ─► Marmalade chat UI (web, mobile-friendly; CLI for development)
                     │ user message
                     ▼
              Go agent orchestrator ───────────► OpenAI API (server-side credential)
@@ -63,7 +76,7 @@ Suggested Go libraries (keep deps small):
           ├── read-only app clients ── HTTPS ──► Sonarr / Radarr / Jellyfin / Prowlarr /
           │                                      SABnzbd / qBittorrent
           ├── monitors + reconciler ──► findings, health and cross-app comparisons
-          └── (later) approved actions ──► runbooks with verification + audit
+          └── (planned) approved media actions ──► verification + audit
                     │
              SQLite conversations, findings, audit
                     ├── ntfy alerts
@@ -328,33 +341,42 @@ Output: a table + JSON report; "library integrity %" = matched items / total ite
 - [x] ADR for: language choice, LLM/tool boundary, read-only-first policy, ID-based matching.
 - [ ] You received a real ntfy alert on your phone from a real (or injected) fault.
 
-## 6. Chatbot and family interface
+## 6. One household chat
 
-The chatbot is the primary way to use Marmalade; the CLI is for developer workflows and scheduled automation. Keep the UI simple and mobile-friendly, and don't make family adopt Discord.
+The browser chat is the primary interface for the owner and household members;
+the CLI remains useful for development and operations. Design one mobile-friendly
+conversation, not separate admin and read-only family products:
 
-| Audience | Need | Recommended UI |
-| --- | --- | --- |
-| **You (admin)** | Investigate, understand, and later approve repairs | Authenticated Marmalade web chat + CLI; ntfy push notifications for unattended issues |
-| **Family** | "Can I get show X?" and "Where's my episode?" | Jellyseerr for requests; later limited, plain-language Marmalade chat |
+- Ask read-only questions about titles, episodes, downloads, availability, and
+  service issues, with understandable evidence and uncertainty.
+- Ask to add a series or movie, request episodes for an existing series, or
+  refresh metadata. The chat helps resolve ambiguity and shows the exact
+  proposed action and its effects. An authenticated household user confirms
+  or cancels an action in the same chat before it is sent.
+- Report whether the request was accepted, completed when verifiable, rejected,
+  or remains unknown. Queuing a search or refresh is not proof of completion.
 
-Family options, roughly in order of recommendation:
+The default product model is **one trusted household permission level** for
+the reviewed chat capabilities; it does not require separate admin/family
+roles. Individual logins may still be useful for session revocation, privacy,
+and audit, but identity and authentication remain design choices. A shared
+account cannot identify which person acted or offer private per-person history.
+Service credentials, configuration, and dangerous infrastructure operations
+remain server-protected regardless of who can use the chat.
 
-1. **Jellyseerr / Seerr (request manager)** — the standard solution. Family logs in with their *existing Jellyfin account*, searches, clicks "Request"; it feeds Sonarr/Radarr automatically. Check whether Ultra.cc offers it as a one-click app. This solves "request things" with **zero custom code** — Marmalade then adds the ops brain behind it.
-2. **Marmalade web chat** (Phase 1 for admin, later family access) — a mobile-friendly chat where people can ask "Where's my episode?" and receive a sourced, plain-language status. Add to phone home screen as a PWA if useful. Go templates + HTMX is enough; no SPA required.
-3. **Email notifications** from Jellyseerr/Jellyfin ("your request is available") — families already read email.
-4. **Family access to the agent** (later phase) — authenticate family accounts and restrict them to a small read-only tool set; answer request/download status without exposing admin controls or server details.
-5. **SMS/WhatsApp/Telegram bot** — possible (Twilio costs money; Telegram is easy but only helps if family uses it). Low priority; ask them.
-6. **Discord** — keep for **you only** (alerts/approvals via webhook, maybe slash commands later). Don't make family adopt it.
-
-Decision for now: Phase 1 = authenticated Marmalade web chat + CLI + ntfy. Use Jellyseerr for requests when ready; expand Marmalade chat to family only after authentication, role boundaries, and privacy behavior are tested.
+The existing local admin chat is loopback-only. Do not expose it to phones or a
+network until the household deployment, authentication, TLS, sessions, and
+threat model are reviewed. Seerr/Jellyseerr is optional, not a prerequisite or
+replacement for adding media through Marmalade chat. Discord and other bots
+are optional future integrations, not required household interfaces.
 
 ## 7. Roadmap
 
 | Phase | Theme | Highlights |
 | --- | --- | --- |
 | **2** | **Agent quality, reliability & observability** | Establish measurable read-only quality; improve scripted and opt-in live evals; measure actual model usage alongside estimates; add privacy-safe metrics, logs, traces and a dashboard; harden and test the authorization boundary. No media-service writes. |
-| **3** | **Safe actions & approvals** | After the Phase 2 readiness gate: one narrowly scoped admin action, preview and explicit approval, durable audit and conservative verification. Prototype only against synthetic/disposable services first. |
-| **4** | **Family access + Jellyseerr** | Separately gated read-only family chat, per-user identity and privacy, safe deployment, and an evaluation of Jellyseerr for requests. No family access to admin actions. |
+| **3** | **Safe actions & approvals** | Complete and verify one narrowly scoped episode refresh through the existing local interface; build reusable preview, confirmation, audit, and recovery safeguards. Test first on synthetic/disposable services. |
+| **4** | **One household chat** | Safely make the same chat available to the household and add reviewed series/movie/episode request and metadata-refresh actions alongside read-only questions. Seerr is optional. |
 | **5** | **Deployment & IaC** | Cross-compiled release binaries (GoReleaser), systemd user service or on-box process, or small VPS via Docker; Terraform/Ansible; secrets handling; automated releases via GitHub Actions |
 | **6** | **Agent extensibility** | Optional MCP server/client integration (Go MCP SDK) to expose or consume tools; additional models behind a provider interface; retrieval over operational history only if a real use case emerges |
 | **7** | **Evals & chaos** | Fault-injection scenarios against the mock stack (stalled torrent, failed import, wrong series ID, disk full, malicious string in a log); score diagnosis accuracy, safety violations, latency, cost per model (Python harness is reasonable here) |
@@ -366,9 +388,10 @@ Decision for now: Phase 1 = authenticated Marmalade web chat + CLI + ntfy. Use J
 
 **Status:** Phase 2 is closed by the user's decision on 2026-12-29, with the
 unchecked items below retained as open limitations and pre-write gates, not
-represented as passed. Phase 3 design and disposable-test preparation are
-authorized; live writes are not. In particular, CI is red and the evaluation
-baseline and dashboard with live metric data remain unverified.
+represented as passed. Since that decision, the user authorized a specific
+episode-refresh rollout; its remaining technical gates are described in Phase
+3. The last recorded CI run was red, and a new remote CI run, the evaluation
+baseline, and the dashboard with live metric data remain unverified.
 
 Work in the following order. Each step should remain useful on its own and should be tested locally with fake services and scripted model responses.
 
@@ -435,28 +458,31 @@ Work in the following order. Each step should remain useful on its own and shoul
 
 #### Phase 2 definition of done and Phase 3 entry gate
 
-Phase 3 must not begin adding live write calls until all of these are true:
+Before enabling live actions or adding further write tools, resolve these gates.
+The isolated first refresh client already exists; its existence does not mean
+the gates passed:
 
-- [ ] All Phase 2 exits above are met and the full CI pipeline is green. *Status: CI on `main` fails at commit 3b966ce ([run](https://github.com/tmeazell1/marmalade/actions/runs/52587948498)). `govulncheck` reports three reachable vulnerabilities in `go.opentelemetry.io/otel/sdk` v1.29.0. The dependency upgrade was denied and has not been applied; subsequent CI checks remain unverified.*
+- [ ] All Phase 2 exits above are met and the full CI pipeline is green. *Status: the local dependency gate was failing on `go.opentelemetry.io/otel/sdk` v1.29.0. The module is upgraded to v1.47.0 and local `govulncheck`, tests, vet, build, and lint pass; a new GitHub Actions run is still required to verify actual CI.*
 - [ ] Read-only evaluation scenarios cover every current tool family and critical failure mode; their baseline and known limitations are documented.
 - [ ] The user has reviewed the privacy/data-flow documentation, telemetry defaults, and any live-model evaluation behavior. *Status: the user signed off on privacy/data flow on 2026-12-29; separate review of telemetry defaults and live-eval behavior is not recorded.*
 - [x] The Go policy boundary proves that only Tier 1 tools execute; all other tiers fail closed. No arbitrary URL, shell, filesystem mutation, or unregistered tool path exists. *Status: the ceiling is fixed at `TierRead` in `tools.New`; `internal/tools/policy_test.go` and the pre-request argument tests pass.*
 - [ ] A Phase 3 action inventory names the exact endpoint and payload, expected impact, preconditions, idempotency, rate limit, approval rule, verification method, timeout/retry behavior, and recovery/rollback limitation for each proposed action.
 - [ ] The first write action is tested against a disposable mock stack with a fake model and fault injection. No test points at the user's real media services.
 - [ ] Approval UX, actor identity, approval expiry, cancellation, duplicate submissions, race conditions, and append-only audit storage are designed before implementation; chat text or model output alone never counts as approval.
-- [x] The user explicitly approves starting Phase 3. *Status: the user requested Phase 3 pre-work on 2026-12-29; design and disposable-test preparation only. This does not authorize implementation of live write calls or a production action.*
+- [x] The user explicitly approves starting Phase 3. *The user later authorized a specific episode-refresh rollout as described below; that authorization is not blanket approval for unrelated targets or actions.*
 
 **Non-goals for Phase 2:** write tools, automatic repair, family/remote access, changing credentials or global service configuration, delete/cleanup operations, arbitrary shell or filesystem actions, and unreviewed external telemetry.
 
 ### Phase 3 — Safe admin actions and approvals
 
-**Recommendation:** complete the remaining pre-write gates, then start with **one
-admin-approved action on one existing item**, not a general-purpose write API
-or family access. Design and disposable-mock work can happen while preparing
-the gate; no live media-service mutation is authorized by this plan. Keep the
-current Tier 1 policy ceiling until the pre-write gate is met and the user
-separately approves live write implementation. A later live rollout needs a separate explicit
-approval for the exact action and target.
+**Recommendation:** complete the remaining pre-write gates, then prove **one
+confirmed action on one existing item** before expanding to household add and
+refresh actions. The existing first-action controls are in the loopback admin
+UI; the intended end state is confirmation within the shared household chat,
+not a permanent requirement for separate admin/family roles. Keep the current
+`TierRead` agent-tool ceiling until each action's reviewed implementation and
+rollout are ready. The user's existing exact-target authorization remains
+recorded below; this roadmap change does not authorize other live targets.
 
 The recorded audit is a useful baseline, not a repair queue: findings can
 represent separate checks on the same item, and library integrity is a matching
@@ -467,9 +493,9 @@ into a bulk or automatic repair.
 #### 3.0 Finish the prerequisite gate
 
 - [ ] Finish or explicitly resolve the unchecked Phase 2 quality, telemetry,
-  privacy, and CI items above before live write implementation. Review the baseline's measurement
-  limits; do not infer a production error rate or proven timeout behavior from
-  a run with none observed.
+  privacy, and CI items above before enabling live writes or integrating more
+  write tools. Review the baseline's measurement limits; do not infer a
+  production error rate or proven timeout behavior from a run with none observed.
 - [ ] Have the user review [docs/data-flow.md](docs/data-flow.md), telemetry
   defaults, any live-eval behavior, and the proposed action's side effects.
   Keep real titles, paths, raw responses, and credentials out of fixtures and
@@ -477,13 +503,42 @@ into a bulk or automatic repair.
 - [ ] Document the action inventory, approval UX, actor identity, expiry,
   cancellation, race handling, and audit design before implementing the action.
   Test the first write only against disposable services with a fake model and
-  fault injection. User approval to start Phase 3 does not authorize a live
-  request by itself. *Initial design: [docs/phase3-prework.md](docs/phase3-prework.md);
-  contract and implementation decisions remain unverified.*
+  fault injection. The later exact-target authorization is narrower than
+  blanket permission for new actions. *Initial design:
+  [docs/phase3-prework.md](docs/phase3-prework.md); contract and implementation
+  decisions remain unverified.*
+
+**Phase 3 implementation and rollout status (2026-12-29):** exact Jellyfin
+episode lookup, a fixed refresh preview, proposal/approval and audit storage,
+a live-action setting, loopback conversation cards, and a no-retry refresh
+client exist outside the read-only agent-tool registry. The user authorized
+preview, approval, and one dispatch for a specific episode. The user confirmed
+that preview, reject, approve, and the expected 10.11.11 dispatch block worked;
+that test was not a live refresh. A disposable 10.11.11 server returned 204
+for a synthetic refresh, which means queued, not completed.
+
+The 10.11.11 live dispatch remains blocked. Before attempting it, verify actual
+credential scope, permission, child-item scope, provider/plugin effects, and
+recovery. The first rollout now binds one canonical episode ID in SQLite and
+atomically consumes its single attempt with the claim; equivalent GUID forms,
+concurrent store connections, restarts, and legacy server references are
+covered by synthetic tests. A handler without its own exact-target flag
+cannot dispatch even if another process enabled the database-wide gate.
+Existing databases with prior attempts cannot automatically establish a new
+binding. This guarantee relies on preserving the same current database:
+restoring an older backup or using another database can lose the evidence.
+There is no reauthorization/reset flow. Startup recovery is not yet wired;
+an interrupted claim remains dispatching and must be treated as unknown, not
+retried. Stop older Marmalade processes before using this gate: older binaries
+do not enforce the new binding. The default-off setting and authorization
+flags are not evidence that a running instance or an existing database is
+currently off. The existing
+exact-target authorization is not blanket authorization for other items,
+adding media, or changing the policy ceiling.
 
 #### 3.1 Select and specify the first action
 
-**Candidate, not yet approved:** request a metadata refresh for **one existing
+**First candidate:** request a metadata refresh for **one existing
 Jellyfin episode**, selected from a fresh read-only lookup. It is relevant to
 season/episode investigations and narrower than a library-wide scan. Refresh
 can still change metadata or artwork, use provider/network resources, invoke
@@ -496,9 +551,10 @@ metadata refresh ([API reference](https://skmtc.dev/jellyfin/apis/jellyfin-api/d
 That is a **candidate contract**, not permission to call it: verify the exact
 endpoint, supported query parameters, defaults, permissions, status codes, and
 side effects against the installed Jellyfin version and a disposable instance.
-Choose and pin explicit non-recursive, non-replacing options only if that
-version supports and actually honors them. Reject series, seasons, libraries,
-missing/ambiguous IDs, and unsupported versions; do not silently broaden scope.
+The endpoint has no `recursive` parameter; verify child-item scope and the
+supported non-replacing options instead of assuming either behavior. Reject
+series, seasons, libraries, missing/ambiguous IDs, and unsupported versions
+for this first action; do not silently broaden scope.
 
 - [ ] Write an action card with the exact versioned endpoint and payload/query,
   allowed item type, expected impact, credentials and required permissions,
@@ -517,10 +573,11 @@ missing/ambiguous IDs, and unsupported versions; do not silently broaden scope.
   timeout, disconnect, crash, or ambiguous response; the request may already
   have taken effect. Require an operator review and a new explicit approval
   before any further attempt.
-- [ ] Defer adding media, searches/downloads, queue removal, global scans,
-  config changes, file operations, and bulk actions. Each future action needs
-  its own inventory, tests, and explicit rollout decision; no arbitrary URL,
-  shell, or filesystem mutation tool.
+- [ ] Complete this first narrow action before live rollout of the planned
+  add-series, add-movie, existing-series episode request, or broader refresh
+  actions. Design and test those separately in Phase 4; do not silently enable
+  searches/downloads. Queue removal, global scans, config changes, file
+  operations, and bulk actions remain out of scope.
 
 #### 3.2 Build the approval boundary
 
@@ -533,10 +590,12 @@ missing/ambiguous IDs, and unsupported versions; do not silently broaden scope.
   precondition snapshot, and current state. Display a human-readable preview
   of that exact proposal. Edits or stale target state invalidate approval and
   require a fresh preview.
-- [ ] Require a deliberate authenticated admin action in the local UI,
-  separate from chat text, for the exact proposal. Provide reject, cancel,
-  expiry, and clear before/after-send behavior. Cancellation before dispatch
-  prevents sending; cancellation after dispatch cannot promise to undo it.
+- [ ] Require a deliberate authenticated confirmation for the exact proposal,
+  separate from model output or ordinary chat text. The first implementation
+  uses the existing local admin UI; the planned household experience puts
+  confirm/cancel controls in the same chat and allows authenticated household
+  users to confirm approved action types. Provide expiry and clear
+  before/after-send behavior.
 - [ ] Enforce the action allowlist, role, target, approval, expiry, user/session
   validity, rate limit, and current preconditions in Go immediately before
   dispatch. Fail closed if policy, state storage, audit, or identity checks
@@ -587,10 +646,11 @@ missing/ambiguous IDs, and unsupported versions; do not silently broaden scope.
 
 #### 3.5 Separate, opt-in live rollout
 
-- [ ] After all Phase 2 gates and disposable tests pass, present the exact
-  action, target, credentials/permissions, side effects, rollback limits, and
-  recovery plan to the user. Get explicit permission for a single live test;
-  a green test suite or chat request is not permission.
+- [ ] After the gates and disposable tests pass, present the exact action,
+  target, credentials/permissions, side effects, rollback limits, and recovery
+  plan. The user already authorized one test for a specific episode; retain that
+  scope and obtain the in-app confirmation before dispatch. A green test suite
+  or model output is not a confirmation.
 - [ ] Back up affected local databases and document service recovery. Run one
   approved action with the user watching; verify only what the service can
   actually prove. Keep unknown outcomes visible and do not retry automatically.
@@ -603,39 +663,167 @@ authorized, and policy continues to reject all other writes. Tier 2 automatic
 actions remain disabled until their own design, risk review, tests, and explicit
 user approval.
 
-#### 3.6 Family interface: design now, implement separately
+**Phase 3 status:** the exact target and one-attempt authorization have been
+supplied. Live rollout is still blocked by the version and safety gates above;
+it has not passed merely because preview and approval controls were tested.
 
-**Recommendation:** retain a loopback-only admin interface during Phase 3 and
-plan a separate Phase 4 read-only family interface. If family access becomes
-the higher priority, it may be scheduled before live write rollout, but only
-after Phase 2 and its own identity, authorization, privacy, and deployment
-gates; it does not depend on enabling writes. Evaluate Jellyseerr/Seerr as the
-family request UI rather than building request/download actions into Marmalade
-first.
+#### 3.6 Transition to one household chat
 
-- [ ] Choose the intended deployment and trust boundary: local network,
-  private network, or public service. Specify TLS termination, trusted proxies,
-  host/origin checks, firewall rules, session cookies, and incident/revocation
-  procedures before exposing anything. The current loopback password prototype
-  is not suitable for remote or family use as-is.
-- [ ] Design individual accounts, authentication and recovery, role changes,
-  session expiry/revocation, CSRF protections, abuse/rate limits, and server-side
-  authorization. Review whether Jellyfin identity can be integrated safely;
-  do not assume its accounts or API keys supply the required authorization.
-- [ ] Define a minimal family read-only allowlist and per-user visibility.
-  Never expose admin health details, paths, credentials, findings, approvals,
-  model traces, or another person's chat/history. Enforce every restriction
-  at the tool and data boundary, not just in the UI or model prompt.
-- [ ] Design separate per-user sessions and conversation storage, deletion and
-  retention, OpenAI data disclosure, consent and household privacy, and spend
-  limits. The existing shared admin session/history and global budget are not
-  sufficient evidence of family isolation.
-- [ ] Test cross-user access, role escalation, session theft/revocation, prompt
-  injection, direct API access, concurrent chats, privacy-safe errors, and
-  mobile accessibility using synthetic users and data. Perform a privacy and
-  security review before a separately approved limited family rollout.
+The previous separate, read-only family design is superseded by the user's
+one-chat direction. Preserve its useful security and concurrency work, but
+do not make a separate family role, a separate chat, or Seerr a prerequisite.
+The first action can remain in the current loopback UI while Phase 4 adapts
+the experience and authorization for the whole trusted household.
+
+- [ ] Choose a safe private-network deployment, authentication and recovery,
+  session expiry/revocation, CSRF protections, rate limits, and TLS/proxy
+  handling before opening the chat to household devices. Do not expose the
+  current loopback password prototype directly.
+- [ ] Give authenticated household users the same reviewed chat actions by
+  default. Enforce action authorization in Go and keep credentials and
+  infrastructure configuration protected; do not infer authorization from a
+  model message. Separate roles are optional future policy, not a requirement.
+- [ ] Decide whether to use individual logins or a shared household account,
+  and document the resulting attribution, conversation privacy, recovery,
+  consent, provider disclosure, retention, backups, and spend-limit tradeoffs.
+- [ ] Reuse or adapt the prototype's session synchronization, bounded
+  requests, generic errors, and synthetic tests; do not treat its restricted
+  catalog or family-only policy as the desired product behavior.
 
 Other ideas parked for later: duplicate/upgrade detection, storage cleanup *recommendations* (never auto-delete), subtitle/audio-track audits, quality-profile compliance reports, per-user watch stats, plugin interface for other app stacks (generalizes it beyond media).
+
+### Phase 4 — One household media chat
+
+**Goal:** one authenticated, mobile-friendly Marmalade chat for the whole
+trusted household. It answers read-only questions and lets an authenticated
+household user request and confirm supported additions and metadata refreshes
+in that same conversation. No mandatory admin/family role split or Seerr
+interface is required. All actions remain narrowly scoped and checked by the
+server, not authorized by the model.
+
+**Planned user experience**
+
+1. A household member asks a question or requests an action in natural
+   language, such as “Add this series” or “Refresh this episode's metadata.”
+2. Marmalade looks up real candidates, asks the user to choose if ambiguous,
+   and produces a plain-language card for the exact proposed change.
+3. The card identifies the item and operation, relevant settings and possible
+   effects, including whether a search/download will be started. The user
+   confirms or cancels **in the chat**; the model cannot confirm for them.
+4. Marmalade reports accepted, verified completed, rejected, or unknown as
+   supported by the actual service. It must not claim that a queued download,
+   import, or refresh has completed.
+
+**Action sequence and specific gates**
+
+- [ ] Complete Phase 3's single-episode refresh gates and live trial for the
+  already authorized target. Adapt its confirmation experience for the
+  household chat without weakening its server-side checks.
+- [ ] **Add a series through Sonarr:** look up candidates using stable service
+  IDs; prevent duplicates; preview the exact title, selected quality profile,
+  destination, seasons/monitoring, and whether to search now. Verify the
+  versioned API contract, configured permissions, side effects, and recovery
+  on synthetic/disposable services before a separate live rollout.
+- [ ] **Add a movie through Radarr:** apply the same exact-selection,
+  duplicate, profile, destination, optional search/download, preview,
+  confirmation, contract, and rollout checks.
+- [ ] **Request episodes for an existing series:** explicitly define whether
+  the operation changes monitoring, initiates a search, or both. Preview the
+  selected series/season/episodes and expected effects; do not imply an episode
+  is already downloaded or available. Test each supported scope independently.
+- [ ] **Broaden metadata refresh:** after the one-episode action is proven,
+  separately review and test each intended item type and version, including
+  child-item scope, external provider/plugin effects, completion evidence, and
+  no automatic retry after uncertain dispatch.
+- [ ] For every write, define typed inputs and allowed endpoints, credentials,
+  version/identity checks, rate and concurrency limits, duplicate handling,
+  approval expiry, durable audit, kill switch, unknown-outcome recovery, and
+  least-privilege expectations. A title, model tool call, or service text alone
+  cannot authorize a change. Keep unsupported, bulk, and unrelated writes blocked.
+
+Design and disposable-service tests for later actions can proceed while the
+first live trial is being prepared; do not claim a later live action is ready
+until its own gates and rollout decision are satisfied. Deleting media remains
+forbidden under the current policy and is not included in this action sequence.
+
+**Household deployment and safeguards**
+
+- [ ] Choose private-network, trusted proxy, or other deployment; define TLS,
+  host/origin/CSRF checks, session cookies, authentication, rate limiting,
+  recovery, and revocation. Keep the existing admin listener loopback-only
+  until a separately reviewed deployment exists.
+- [ ] Choose shared household or individual sign-in. Both may grant the same
+  action permissions; do not require a separate admin/family product. If
+  credentials are shared, disclose that individual attribution and private
+  per-person history cannot be guaranteed. Do not assume Jellyfin credentials
+  automatically confer authorization.
+- [ ] Protect API keys, passwords, internal service details, and configuration
+  at the server boundary. Explain model-provider disclosure and household
+  conversation privacy; decide retention, backup/WAL deletion, and spend
+  limits. A server or database operator may still access stored information.
+- [ ] Test ambiguity, injection, authorization and direct API bypass, stolen
+  and revoked sessions, stale previews, concurrent chats and approvals,
+  deletion of conversation history, process crashes, storage failure, and
+  duplicate/unknown writes using synthetic data and disposable services.
+  Include mobile accessibility, a race-detector run on a host with a
+  CGO-compatible compiler, and an independent privacy/security review.
+
+**Current implementation, not the target:** `serve` does not attach the
+separate family prototype. That prototype currently has distinct family
+sessions, a `TierRead` curated-catalog tool, and no family write access; its
+catalog is not live availability. It has useful session synchronization,
+rate limits, privacy-safe errors, and synthetic tests, but its unsalted
+in-memory password hashes, global lockout, bearer cookies, and per-process
+limits are not a production household identity/deployment solution. Keep it
+unwired while adapting or replacing it for the unified design; do not imply
+that these plan changes enable household access or live writes today.
+
+The existing loopback/terminal chat can now use a read-only Sonarr catalog
+lookup to find series candidates by title and compare their TVDB IDs with
+Sonarr's current list. The lookup may send the title to external metadata
+providers. It reports incomplete or failed duplicate checks as unknown and
+never treats a missing ID match as proof of absence. Tests use synthetic
+services and a scripted model; real-provider behavior and real-model tool
+selection have not been verified. This is discovery only, not an approval or
+write.
+
+The loopback UI also offers a read-only series-add planning preview. A user
+enters a selected TVDB ID and explicitly chooses a quality profile, destination
+ID, monitoring mode, and search choice. The server re-reads Sonarr settings,
+checks the current series list, and looks up the exact ID before returning the
+title, type, known seasons, and choices. Destination paths are hidden; users
+must verify the destination ID in Sonarr. This preview is not persisted,
+cannot authorize an add, and may become stale. Synthetic tests cover duplicate
+and incomplete data, stale settings, rejected direct write routes, and session
+revocation. Service contract, monitoring semantics, duplicate races, durable
+approval, recovery, and a separate live rollout remain open.
+The [upstream lookup controller](https://github.com/Sonarr/Sonarr/blob/develop/src/Sonarr.Api.V3/Series/SeriesLookupController.cs)
+and [series resource](https://github.com/Sonarr/Sonarr/blob/develop/src/Sonarr.Api.V3/Series/SeriesResource.cs)
+were consulted for the preview fields; these development-branch sources do not
+verify the installed Sonarr version or authorize a write.
+
+The loopback UI places manually requested episode-refresh previews and
+their approve/reject/cancel/dispatch controls in the conversation. The user
+still enters an exact Jellyfin ID outside the chat, sees a technical preview,
+and must separately approve and dispatch; natural-language action requests,
+candidate selection, and household access are not implemented. A dispatch
+error is treated conservatively as possibly unknown in the UI. The
+10.11.11 dispatch block and read-only agent-tool ceiling are unchanged.
+
+**Exit:** one reviewed private-network chat supports the agreed read questions
+and tested add-series, add-movie, episode-request, and metadata-refresh scopes,
+with in-chat confirmation, honest outcomes, and durable recovery safeguards.
+All participating household users can use those reviewed actions under the
+chosen authentication model. Public access requires a separate deployment and
+security review.
+
+**Optional Seerr evaluation:** [Seerr](https://docs.seerr.dev/) provides a
+separate request interface with Jellyfin integration, moderation, and
+Sonarr/Radarr integration. It may be used if the household wants it, but it is
+not needed for Marmalade's planned chat-based requests. Its
+[sign-in defaults and request limits](https://docs.seerr.dev/using-seerr/settings/users/)
+must be independently reviewed before use; they have not been verified on the
+household's installation.
 
 ## 8. Safety model (design now, enforce in Go)
 
@@ -686,19 +874,28 @@ Portfolio checklist: private repo → history/secret review → public; mock-sta
 | 3 | Read-only tool registry, Go OpenAI adapter, `chat` CLI, first investigation flow |
 | 4 | Reconciler + tests, SQLite conversation/findings store, authenticated web chat + mock stack |
 | 5 | `watch`, ntfy notifications, agent scenario tests and usage/cost limits |
-| 6+ | Observability, family roles/Jellyseerr, then approved remediation |
+| 6+ | Observability, reviewed action safeguards, then one household chat with approved media requests |
 
 ## 12. Open questions / decisions to make
 
 1. Does the Ultra.cc external URL accept API-key calls from your PC, or do we need a tunnel/on-box deployment? (Answered by §4.6.)
 2. Does Ultra.cc allow long-running custom processes on your plan? (Check their docs/support.)
-3. Is Jellyseerr/Seerr already installed or available as an app?
-4. Which family members actually need an interface, and on what devices (phones, TVs, laptops)?
+3. If desired, is optional Jellyseerr/Seerr installed or available as an app?
+4. Which household members need the chat, and on what devices (phones, TVs, laptops)?
 5. Which OpenAI model do you want to start evaluating? Configure it by name rather than hard-coding it, and verify availability when implementing.
-6. Should family access initially be restricted to read-only status questions, with requests still submitted through Jellyseerr?
+6. Should household members use individual logins or a shared account? Either
+   can use the same reviewed actions; document the privacy and attribution
+   tradeoffs before deployment.
+7. Which quality profiles, destinations, monitoring defaults, and search
+   behavior should be shown for each requested series, movie, or episode?
 
 ## 13. Immediate next steps
 
-1. Install Go, Docker Desktop, `gh`, golangci-lint, go-task, gitleaks (§4.2).
-2. Gather credentials into a local `.env` (§4.4) and run the smoke tests (§4.6).
-3. Report back which services were reachable — then scaffold the Go module, CI, `check` command, and first read-only agent tool.
+1. Finish the Phase 3 refresh safety gaps and the 10.11.11 disposable tests;
+   preserve the existing one-target authorization and keep live dispatch
+   blocked until its gates pass.
+2. Design the unified chat confirmation flow and action cards for Sonarr
+   series, Radarr movies, existing-series episode requests, and later metadata
+   refresh scopes. Implement and test each against synthetic services first.
+3. Choose and review household authentication and private-network deployment;
+   adapt the existing prototype without enabling remote access prematurely.

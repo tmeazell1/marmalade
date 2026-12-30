@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"sync"
@@ -27,6 +28,8 @@ import (
 	"github.com/tmeazell1/marmalade/internal/budget"
 	"github.com/tmeazell1/marmalade/internal/chat"
 	"github.com/tmeazell1/marmalade/internal/check"
+	"github.com/tmeazell1/marmalade/internal/clients/jellyfin"
+	"github.com/tmeazell1/marmalade/internal/clients/sonarr"
 	"github.com/tmeazell1/marmalade/internal/config"
 	"github.com/tmeazell1/marmalade/internal/httpclient"
 	"github.com/tmeazell1/marmalade/internal/obs"
@@ -57,8 +60,11 @@ type options struct {
 
 	jsonOutput bool
 
-	live     bool
-	scenario string
+	live               bool
+	scenario           string
+	enableLiveActions  bool
+	confirmLiveActions bool
+	liveItemID         string
 
 	interval, stallAfter     time.Duration
 	notify, once, testNotify bool
@@ -92,6 +98,9 @@ func parseOptions(command string, args []string, errOut io.Writer) (options, boo
 		if command == "serve" {
 			flags.IntVar(&o.port, "port", 8787, "loopback web chat port")
 			flags.StringVar(&o.metricsAddr, "metrics-addr", "", "optional numeric loopback address for chat metrics")
+			flags.BoolVar(&o.enableLiveActions, "enable-live-actions", false, "enable exact-target live dispatch for this serve process")
+			flags.BoolVar(&o.confirmLiveActions, "confirm-live-actions", false, "confirm the exact-target live dispatch authorization")
+			flags.StringVar(&o.liveItemID, "live-item-id", "", "exact Jellyfin episode item ID authorized for live dispatch")
 		}
 	case "watch":
 		flags.StringVar(&o.statePath, "state-db", "", "findings database path (default: user configuration directory)")
@@ -385,6 +394,23 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 			report(errOut, "Could not close history database:", err)
 		}
 	}()
+	if o.enableLiveActions || o.confirmLiveActions || o.liveItemID != "" {
+		if !o.enableLiveActions || !o.confirmLiveActions || o.liveItemID == "" {
+			report(errOut, "Exact live rollout requires --enable-live-actions, --confirm-live-actions, and --live-item-id.")
+			return 1
+		}
+		if !regexp.MustCompile(`^(?:[0-9A-Fa-f]{32}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$`).MatchString(o.liveItemID) {
+			report(errOut, "Live item ID must be an exact Jellyfin GUID.")
+			return 1
+		}
+		if err := state.EnableLiveTarget(ctx, o.liveItemID, time.Now()); err != nil {
+			report(errOut, "Could not enable exact live actions:", err)
+			return 1
+		}
+	} else if err := state.SetLiveActionsEnabled(ctx, false, time.Now()); err != nil {
+		report(errOut, "Could not keep live actions disabled:", err)
+		return 1
+	}
 	session, err := chat.NewRecorder(ctx, assistant.NewSession(), state, registry.Redact, cfg.HistoryDays, errOut)
 	if err != nil {
 		report(errOut, "History error:", err)
@@ -403,9 +429,29 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 		return 1
 	}
 	defer func() { _ = listener.Close() }()
-	handler, err := chat.NewWeb(session, listener.Addr(), string(cfg.WebPassword))
+	jellyfinClient, err := jellyfin.New(cfg.Jellyfin, httpClient)
+	if err != nil {
+		report(errOut, "Could not initialize Jellyfin approval client:", err)
+		return 1
+	}
+	var handler *chat.Web
+	if o.enableLiveActions {
+		handler, err = chat.NewWebWithLiveTarget(session, listener.Addr(), string(cfg.WebPassword), state, jellyfinClient, o.liveItemID)
+	} else {
+		handler, err = chat.NewWebWithApprovals(session, listener.Addr(), string(cfg.WebPassword), state, jellyfinClient)
+	}
 	if err != nil {
 		report(errOut, "Could not initialize web chat:", err)
+		return 1
+	}
+	sonarrClient, err := sonarr.New(cfg.Sonarr, httpClient)
+	if err != nil {
+		report(errOut, "Could not initialize Sonarr preview client:", err)
+		return 1
+	}
+	handler, err = chat.NewWebWithSeriesAddPreview(handler, sonarrClient, cfg.Redactor())
+	if err != nil {
+		report(errOut, "Could not initialize series preview:", err)
 		return 1
 	}
 	serveCtx, cancel := context.WithCancel(ctx)

@@ -22,21 +22,23 @@ const compareSchema = `{"type":"object","properties":{"media_type":{"type":"stri
 const episodeSchema = `{"type":"object","properties":{"series_id":{"type":"integer","minimum":1},"page":{"type":"integer","minimum":1,"maximum":1000000}},"required":["series_id","page"],"additionalProperties":false}`
 const jellyEpisodesSchema = `{"type":"object","properties":{"series_id":{"type":"string","minLength":1,"maxLength":128},"page":{"type":"integer","minimum":1,"maximum":1000000}},"required":["series_id","page"],"additionalProperties":false}`
 const searchTitlesSchema = `{"type":"object","properties":{"media_type":{"type":"string","enum":["series","movie"]},"title":{"type":"string","minLength":1,"maxLength":128},"page":{"type":"integer","minimum":1,"maximum":1000000}},"required":["media_type","title","page"],"additionalProperties":false}`
+const lookupSeriesSchema = `{"type":"object","properties":{"title":{"type":"string","minLength":1,"maxLength":128},"page":{"type":"integer","minimum":1,"maximum":1000000}},"required":["title","page"],"additionalProperties":false}`
 const seasonEpisodesSchema = `{"type":"object","properties":{"service":{"type":"string","enum":["sonarr","jellyfin"]},"series_id":{"type":"string","minLength":1,"maxLength":128},"season":{"type":"integer","minimum":0,"maximum":10000},"page":{"type":"integer","minimum":1,"maximum":1000000}},"required":["service","series_id","season","page"],"additionalProperties":false}`
 
 func (r *Registry) register() error {
 	return r.add(TierRead, map[string]entry{
-		"get_service_health":    {Definition{"get_service_health", "Get service health or connectivity; a reachable service is not necessarily healthy.", json.RawMessage(serviceSchema)}, r.serviceHealth},
-		"get_download_queue":    {Definition{"get_download_queue", "Get one page of download queue items.", json.RawMessage(downloadSchema)}, r.downloadQueue},
-		"get_failed_downloads":  {Definition{"get_failed_downloads", "Get failed downloads from one history page or qBittorrent's current torrents; results are not exhaustive if more pages exist.", json.RawMessage(failedSchema)}, r.failedDownloads},
-		"get_missing_media":     {Definition{"get_missing_media", "Get one page of episodes missing according to Sonarr.", json.RawMessage(missingSchema)}, r.missingMedia},
-		"get_disk_status":       {Definition{"get_disk_status", "Get disk free and total bytes reported by Sonarr or Radarr.", json.RawMessage(diskSchema)}, r.diskStatus},
-		"compare_library_item":  {Definition{"compare_library_item", "Compare a series by TVDB ID or a movie by TMDB ID with Jellyfin; an incomplete scan cannot establish absence.", json.RawMessage(compareSchema)}, r.compareLibrary},
-		"get_indexer_status":    {Definition{"get_indexer_status", "Get one page of Prowlarr indexers and reported failure/disable status.", json.RawMessage(missingSchema)}, r.indexerStatus},
-		"get_series_episodes":   {Definition{"get_series_episodes", "Get one page of Sonarr episodes for a Sonarr series ID.", json.RawMessage(episodeSchema)}, r.seriesEpisodes},
-		"get_jellyfin_episodes": {Definition{"get_jellyfin_episodes", "Get one page of Jellyfin episodes for a Jellyfin series ID.", json.RawMessage(jellyEpisodesSchema)}, r.jellyfinEpisodes},
-		"search_titles":         {Definition{"search_titles", "Search Sonarr and Jellyfin for a series title, or Radarr and Jellyfin for a movie title. Returns per-service matches and pagination; service errors or no match do not prove absence. IDs belong to their reported service.", json.RawMessage(searchTitlesSchema)}, r.searchTitles},
-		"get_season_episodes":   {Definition{"get_season_episodes", "Get one season of episodes by a series ID returned by the specified service. Sonarr reports files; Jellyfin lists non-missing library episodes. Paginated.", json.RawMessage(seasonEpisodesSchema)}, r.seasonEpisodes},
+		"get_service_health":       {Definition{"get_service_health", "Get service health or connectivity; a reachable service is not necessarily healthy.", json.RawMessage(serviceSchema)}, r.serviceHealth},
+		"get_download_queue":       {Definition{"get_download_queue", "Get one page of download queue items.", json.RawMessage(downloadSchema)}, r.downloadQueue},
+		"get_failed_downloads":     {Definition{"get_failed_downloads", "Get failed downloads from one history page or qBittorrent's current torrents; results are not exhaustive if more pages exist.", json.RawMessage(failedSchema)}, r.failedDownloads},
+		"get_missing_media":        {Definition{"get_missing_media", "Get one page of episodes missing according to Sonarr.", json.RawMessage(missingSchema)}, r.missingMedia},
+		"get_disk_status":          {Definition{"get_disk_status", "Get disk free and total bytes reported by Sonarr or Radarr.", json.RawMessage(diskSchema)}, r.diskStatus},
+		"compare_library_item":     {Definition{"compare_library_item", "Compare a series by TVDB ID or a movie by TMDB ID with Jellyfin; an incomplete scan cannot establish absence.", json.RawMessage(compareSchema)}, r.compareLibrary},
+		"get_indexer_status":       {Definition{"get_indexer_status", "Get one page of Prowlarr indexers and reported failure/disable status.", json.RawMessage(missingSchema)}, r.indexerStatus},
+		"get_series_episodes":      {Definition{"get_series_episodes", "Get one page of Sonarr episodes for a Sonarr series ID.", json.RawMessage(episodeSchema)}, r.seriesEpisodes},
+		"get_jellyfin_episodes":    {Definition{"get_jellyfin_episodes", "Get one page of Jellyfin episodes for a Jellyfin series ID.", json.RawMessage(jellyEpisodesSchema)}, r.jellyfinEpisodes},
+		"search_titles":            {Definition{"search_titles", "Search Sonarr and Jellyfin for a series title, or Radarr and Jellyfin for a movie title. Returns per-service matches and pagination; service errors or no match do not prove absence. IDs belong to their reported service.", json.RawMessage(searchTitlesSchema)}, r.searchTitles},
+		"lookup_series_candidates": {Definition{"lookup_series_candidates", "Find possible series in Sonarr's external metadata catalog by title. This may contact an external provider. Results are candidates, not additions or proof of availability; never claim an action occurred.", json.RawMessage(lookupSeriesSchema)}, r.lookupSeriesCandidates},
+		"get_season_episodes":      {Definition{"get_season_episodes", "Get one season of episodes by a series ID returned by the specified service. Sonarr reports files; Jellyfin lists non-missing library episodes. Paginated.", json.RawMessage(seasonEpisodesSchema)}, r.seasonEpisodes},
 	})
 }
 

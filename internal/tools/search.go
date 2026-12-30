@@ -32,6 +32,78 @@ type searchResult struct {
 	Items   []titleMatch `json:"items,omitempty"`
 }
 
+type seriesCandidate struct {
+	TVDBID   int    `json:"tvdb_id"`
+	Title    string `json:"title"`
+	Year     int    `json:"year,omitempty"`
+	InSonarr string `json:"in_sonarr"`
+}
+
+func (r *Registry) lookupSeriesCandidates(ctx context.Context, raw json.RawMessage) (any, error) {
+	args, err := decode[struct {
+		Title string `json:"title"`
+		Page  int    `json:"page"`
+	}](raw)
+	if err != nil || normalizeTitle(args.Title) == "" || len([]rune(args.Title)) > 128 || !validPage(args.Page) {
+		return nil, fmt.Errorf("invalid tool arguments")
+	}
+	found, err := r.sonarr.LookupSeries(ctx, args.Title)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range found {
+		if item.TVDBID <= 0 || strings.TrimSpace(item.Title) == "" || item.Year < 0 || item.Year > 9999 {
+			return nil, fmt.Errorf("invalid Sonarr catalog response")
+		}
+	}
+	managed, managedErr := r.sonarr.Series(ctx)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	known := make(map[int]bool, len(managed))
+	check := "complete"
+	if managedErr != nil {
+		check = "unavailable"
+	} else {
+		for _, item := range managed {
+			if item.ID <= 0 || item.TVDBID <= 0 || strings.TrimSpace(item.Title) == "" {
+				check = "incomplete"
+			} else {
+				known[item.TVDBID] = true
+			}
+		}
+	}
+	start := (args.Page - 1) * pageSize
+	if start > len(found) {
+		start = len(found)
+	}
+	end := min(start+pageSize, len(found))
+	items := make([]seriesCandidate, 0, end-start)
+	for _, item := range found[start:end] {
+		existing := "unknown"
+		if known[item.TVDBID] {
+			existing = "present"
+		} else if check == "complete" {
+			existing = "not_listed_by_tvdb_id"
+		}
+		items = append(items, seriesCandidate{TVDBID: item.TVDBID, Title: r.text(strings.TrimSpace(item.Title)), Year: item.Year, InSonarr: existing})
+	}
+	hasMore := end < len(found)
+	status := obs.Complete
+	if args.Page != 1 || hasMore || check != "complete" {
+		status = obs.Partial
+	}
+	return observedStatus("sonarr", struct {
+		Page           int               `json:"page"`
+		Total          int               `json:"total"`
+		HasMore        bool              `json:"has_more"`
+		DuplicateCheck string            `json:"duplicate_check"`
+		Items          []seriesCandidate `json:"items"`
+		Notice         string            `json:"notice"`
+	}{args.Page, len(found), hasMore, check, items,
+		"Catalog candidates only; no series was added. A missing TVDB match does not prove there is no duplicate."}, status), nil
+}
+
 func normalizeTitle(s string) string {
 	var b strings.Builder
 	space := false

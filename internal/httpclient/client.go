@@ -162,6 +162,65 @@ func (c *Client) DoLimit(req *http.Request, service string, limit int64) (result
 	return nil, fmt.Errorf("request failed")
 }
 
+// DoStatus performs no retry and reports the exact HTTP status for POST
+// outcomes that require conservative verification.
+func (c *Client) DoStatus(req *http.Request, service string, limit int64) (status int, result []byte, resultErr error) {
+	service = safeService(service)
+	ctx, span := tracing.Start(req.Context(), tracing.Service)
+	tracing.Set(span, "service", service)
+	defer func() {
+		outcome := "success"
+		if resultErr != nil {
+			outcome = "failed"
+		}
+		tracing.Finish(span, outcome)
+	}()
+	if err := tracing.Error(ctx); err != nil {
+		return 0, nil, err
+	}
+	req = req.WithContext(ctx)
+	started := time.Now()
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		outcome := "failed"
+		if isTimeout(err) || isTimeout(req.Context().Err()) {
+			outcome = "timeout"
+		}
+		c.logAttempt(req.Context(), service, req.Method, outcome, 0, 1, time.Since(started))
+		if isTimeout(err) || isTimeout(req.Context().Err()) {
+			return 0, nil, &TimeoutError{}
+		}
+		return 0, nil, fmt.Errorf("request failed or timed out")
+	}
+	status = resp.StatusCode
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	_ = resp.Body.Close()
+	outcome := "success"
+	if status < 200 || status >= 300 {
+		outcome = "http_error"
+	} else if readErr != nil && isTimeout(readErr) {
+		outcome = "timeout"
+	} else if readErr != nil {
+		outcome = "read_error"
+	} else if int64(len(body)) > limit {
+		outcome = "oversized"
+	}
+	c.logAttempt(req.Context(), service, req.Method, outcome, status, 1, time.Since(started))
+	if status < 200 || status >= 300 {
+		return status, nil, &StatusError{Code: status}
+	}
+	if readErr != nil {
+		if isTimeout(readErr) || isTimeout(req.Context().Err()) {
+			return status, nil, &TimeoutError{}
+		}
+		return status, nil, fmt.Errorf("could not read service response")
+	}
+	if int64(len(body)) > limit {
+		return status, nil, fmt.Errorf("service response exceeded size limit")
+	}
+	return status, body, nil
+}
+
 func (c *Client) logAttempt(ctx context.Context, service, method, outcome string, status, attempt int, elapsed time.Duration) {
 	if c.Observer != nil {
 		c.Observer.ObserveAttempt(service, outcome, attempt)

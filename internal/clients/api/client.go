@@ -82,6 +82,32 @@ func (c *Client) PostForm(ctx context.Context, path string, form url.Values) ([]
 	return c.request(ctx, http.MethodPost, path, nil, strings.NewReader(form.Encode()))
 }
 
+func (c *Client) Post(ctx context.Context, path string, query url.Values, body io.Reader) ([]byte, error) {
+	return c.request(ctx, http.MethodPost, path, query, body)
+}
+
+func (c *Client) PostStatus(ctx context.Context, path string, query url.Values, body io.Reader) (int, []byte, error) {
+	if query == nil {
+		query = make(url.Values)
+	}
+	target := c.base + path
+	if encoded := query.Encode(); encoded != "" {
+		target += "?" + encoded
+	}
+	req, err := httpclient.NewRequest(ctx, http.MethodPost, target, body)
+	if err != nil {
+		return 0, nil, err
+	}
+	switch c.auth {
+	case APIKeyHeader:
+		req.Header.Set("X-Api-Key", string(c.key))
+	case JellyfinToken:
+		req.Header.Set("Authorization", `MediaBrowser Token="`+string(c.key)+`"`)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return c.client.DoStatus(req, c.name, responseLimit)
+}
+
 func (c *Client) GetJSON(ctx context.Context, path string, query url.Values, result any) error {
 	body, err := c.Get(ctx, path, query)
 	if err != nil {
