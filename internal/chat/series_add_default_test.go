@@ -21,6 +21,7 @@ import (
 type seriesChatModel struct {
 	t         *testing.T
 	round     int
+	turn      int
 	ambiguous bool
 	fail      bool
 }
@@ -29,6 +30,7 @@ func (m *seriesChatModel) Complete(_ context.Context, req agent.Request) (agent.
 	m.round++
 	switch m.round {
 	case 1:
+		m.turn++
 		found := false
 		for _, tool := range req.Tools {
 			found = found || tool.Name == "add_series"
@@ -37,7 +39,7 @@ func (m *seriesChatModel) Complete(_ context.Context, req agent.Request) (agent.
 			m.t.Fatal("series capability not exposed")
 		}
 		return agent.Message{Role: "assistant", ToolCalls: []agent.ToolCall{{
-			ID: "lookup", Name: "lookup_series_candidates", Arguments: json.RawMessage(`{"title":"Fixture Series","page":1}`),
+			ID: fmt.Sprintf("lookup%d", m.turn), Name: "lookup_series_candidates", Arguments: json.RawMessage(`{"title":"Fixture Series","page":1}`),
 		}}}, nil
 	case 2:
 		if !strings.Contains(req.Messages[len(req.Messages)-1].Content, `"tvdb_id":123`) {
@@ -47,7 +49,7 @@ func (m *seriesChatModel) Complete(_ context.Context, req agent.Request) (agent.
 			return agent.Message{Role: "assistant", Content: "Which version did you mean?"}, nil
 		}
 		return agent.Message{Role: "assistant", ToolCalls: []agent.ToolCall{{
-			ID: "prepare", Name: "add_series", Arguments: json.RawMessage(`{"tvdb_id":123}`),
+			ID: fmt.Sprintf("prepare%d", m.turn), Name: "add_series", Arguments: json.RawMessage(`{"tvdb_id":123}`),
 		}}}, nil
 	case 3:
 		if m.fail {
@@ -144,6 +146,75 @@ func TestChatSeriesConfirmationAddsOnceWithDefaults(t *testing.T) {
 	}
 }
 
+func TestChatSeriesCanBeAddedAgainAfterRemoval(t *testing.T) {
+	web, fixture, model := chatSeriesFixture(t)
+	fixture.writeHook = func(w http.ResponseWriter, req *http.Request) {
+		var draft sonarr.SeriesAddRequest
+		if err := json.NewDecoder(req.Body).Decode(&draft); err != nil {
+			t.Error(err)
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": 42, "title": draft.Title, "tvdbId": draft.TVDBID,
+			"qualityProfileId": draft.QualityProfileID, "rootFolderPath": draft.RootFolderPath,
+			"seriesType": draft.SeriesType, "seasonFolder": draft.SeasonFolder,
+			"monitored": draft.Monitored, "monitorNewItems": draft.MonitorNewItems,
+		})
+	}
+	cookie := signIn(t, web)
+	first := requestChatSeries(t, web, cookie)
+	if rec := post(web, "/api/series-add/live-confirm-add", seriesDecisionBody(first), cookie); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"accepted"`) {
+		t.Fatalf("first add failed: %d %s", rec.Code, rec.Body.String())
+	}
+	fixture.mu.Lock()
+	fixture.managed = `[{"id":42,"title":"Fixture Series","tvdbId":123}]`
+	fixture.mu.Unlock()
+	model.round = 0
+	rec := post(web, "/api/chat", `{"message":"add Fixture Series"}`, cookie)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "already in Sonarr") ||
+		strings.Contains(rec.Body.String(), `"confirmation"`) || fixture.writes.Load() != 1 {
+		t.Fatalf("existing series was not reported: %d %s", rec.Code, rec.Body.String())
+	}
+	fixture.mu.Lock()
+	fixture.managed = `[]`
+	fixture.mu.Unlock()
+	model.round = 0
+	second := requestChatSeries(t, web, cookie)
+	if rec := post(web, "/api/series-add/live-confirm-add", seriesDecisionBody(second), cookie); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), `"accepted"`) || fixture.writes.Load() != 2 {
+		t.Fatalf("re-add after removal failed: %d %s writes=%d", rec.Code, rec.Body.String(), fixture.writes.Load())
+	}
+}
+
+func TestChatSeriesReportsAlreadyPresentAtConfirmation(t *testing.T) {
+	web, fixture, _ := chatSeriesFixture(t)
+	cookie := signIn(t, web)
+	id := requestChatSeries(t, web, cookie)
+	fixture.mu.Lock()
+	fixture.managed = `[{"id":42,"title":"Fixture Series","tvdbId":123}]`
+	fixture.mu.Unlock()
+	rec := post(web, "/api/series-add/live-confirm-add", seriesDecisionBody(id), cookie)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"code":"series_already_exists"`) ||
+		!strings.Contains(rec.Body.String(), "already in Sonarr") || fixture.writes.Load() != 0 {
+		t.Fatalf("existing series was not reported: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestChatSeriesDoesNotAddWhenSonarrListIsIncomplete(t *testing.T) {
+	web, fixture, _ := chatSeriesFixture(t)
+	cookie := signIn(t, web)
+	id := requestChatSeries(t, web, cookie)
+	fixture.mu.Lock()
+	fixture.managed = `[{"id":42,"title":"Fixture Series"}]`
+	fixture.mu.Unlock()
+	rec := post(web, "/api/series-add/live-confirm-add", seriesDecisionBody(id), cookie)
+	if rec.Code != http.StatusConflict || fixture.writes.Load() != 0 {
+		t.Fatalf("incomplete Sonarr list allowed an add: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestChatSeriesDefaultsAndModelFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -174,7 +245,7 @@ func TestChatSeriesDefaultsAndModelFailures(t *testing.T) {
 func TestChatSeriesStaleCancelAndUnknown(t *testing.T) {
 	for _, mode := range []string{"stale", "cancel", "unknown"} {
 		t.Run(mode, func(t *testing.T) {
-			web, fixture, _ := chatSeriesFixture(t)
+			web, fixture, model := chatSeriesFixture(t)
 			cookie := signIn(t, web)
 			id := requestChatSeries(t, web, cookie)
 			switch mode {
@@ -199,6 +270,11 @@ func TestChatSeriesStaleCancelAndUnknown(t *testing.T) {
 				}
 				if rec := post(web, "/api/series-add/live-confirm-add", seriesDecisionBody(id), cookie); rec.Code != http.StatusConflict || fixture.writes.Load() != 1 {
 					t.Fatalf("unknown retried: %d", rec.Code)
+				}
+				model.round = 0
+				retry := requestChatSeries(t, web, cookie)
+				if rec := post(web, "/api/series-add/live-confirm-add", seriesDecisionBody(retry), cookie); rec.Code != http.StatusConflict || fixture.writes.Load() != 1 {
+					t.Fatalf("new proposal retried an unknown outcome: %d", rec.Code)
 				}
 			}
 		})

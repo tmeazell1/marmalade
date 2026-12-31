@@ -162,6 +162,8 @@ uses the `Any` profile, accessible destination 1, regular-season monitoring
 (excluding specials), new-season monitoring, season folders, and missing-episode
 search. **Search may start downloads.** The required profile and destination
 must exist. Sonarr acceptance does not confirm download or import.
+If you remove a previously added series from Sonarr, a new confirmed request
+can add it again after checking that it is absent.
 
 Live series additions are enabled by default for an eligible Sonarr endpoint.
 Terminal and family chat remain read-only. See the

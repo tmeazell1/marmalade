@@ -801,9 +801,10 @@ and family chat retain the read-only policy. Synthetic tests cover session
 isolation, concurrent confirmation, unknown responses, stale defaults,
 revocation, storage failures, and action isolation.
 
-Successive confirmed additions of different TVDB IDs are allowed after
-acceptance. Previously attempted IDs cannot be attempted again, and an
-in-flight or unknown series result blocks further dispatches. There is no CLI
+Successive confirmed additions are allowed after acceptance, including the
+same series after a fresh Sonarr check finds it absent. An in-flight or unknown
+series result blocks further dispatches; a same-target attempt accepted after
+the fresh check also blocks that stale confirmation. There is no CLI
 for reconciling unknown outcomes. The barrier does not guard other databases,
 direct Sonarr writes, other clients, or a restored older database, and external
 writers can race the duplicate check. Its endpoint fingerprint binds a URL, not

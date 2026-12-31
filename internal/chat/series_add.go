@@ -385,11 +385,10 @@ func (w *Web) createSeriesProposal(req *http.Request, input seriesAddInput, live
 	}
 	preview, draft, err := w.buildSeriesAddPreview(req.Context(), input)
 	if err != nil {
-		code, message := http.StatusBadGateway, "could not prepare series proposal"
 		if errors.Is(err, errSeriesAlreadyManaged) {
-			code, message = http.StatusConflict, "series is already listed in Sonarr"
+			return seriesProposalResult{}, http.StatusConflict, errSeriesAlreadyManaged
 		}
-		return fail(code, message)
+		return fail(http.StatusBadGateway, "could not prepare series proposal")
 	}
 	if draft == nil {
 		return fail(http.StatusUnprocessableEntity, "Sonarr version is not supported for series proposals")
@@ -484,6 +483,7 @@ func (w *Web) handleSeriesAddDecision(out http.ResponseWriter, req *http.Request
 	evidence := approval.Evidence{}
 	var draft *sonarr.SeriesAddRequest
 	var endpointRef string
+	var auditBeforeCheck int64
 	if req.URL.Path == "/api/series-add/confirm" || req.URL.Path == "/api/series-add/live-approve" ||
 		req.URL.Path == "/api/series-add/live-dispatch" || req.URL.Path == "/api/series-add/live-confirm-add" {
 		var snapshot seriesAddSnapshot
@@ -507,8 +507,19 @@ func (w *Web) handleSeriesAddDecision(out http.ResponseWriter, req *http.Request
 				return
 			}
 		}
+		if w.defaultSeriesAdds && (req.URL.Path == "/api/series-add/live-confirm-add" || req.URL.Path == "/api/series-add/live-dispatch") {
+			auditBeforeCheck, err = w.approvals.SeriesAddAuditWatermark(req.Context())
+			if err != nil {
+				w.seriesAddReply(out, req, http.StatusServiceUnavailable, map[string]string{"error": "could not check previous series additions"})
+				return
+			}
+		}
 		var preview seriesAddPreview
 		preview, draft, err = w.buildSeriesAddPreview(req.Context(), snapshot.Input)
+		if errors.Is(err, errSeriesAlreadyManaged) {
+			w.seriesAddReply(out, req, http.StatusConflict, map[string]string{"error": "This series is already in Sonarr.", "code": "series_already_exists"})
+			return
+		}
 		if live {
 			preview = liveSeriesPreview(preview)
 		}
@@ -525,7 +536,7 @@ func (w *Web) handleSeriesAddDecision(out http.ResponseWriter, req *http.Request
 		evidence = approval.Evidence{AdminSessionValid: true, ExactPreview: true}
 	}
 	if req.URL.Path == "/api/series-add/live-dispatch" {
-		w.dispatchLiveSeriesAdd(out, req, proposal, sessionRef, endpointRef, draft)
+		w.dispatchLiveSeriesAdd(out, req, proposal, sessionRef, endpointRef, draft, auditBeforeCheck)
 		return
 	}
 	err = w.auth.withValid(req, func(check func() (time.Time, bool)) error {
@@ -546,12 +557,12 @@ func (w *Web) handleSeriesAddDecision(out http.ResponseWriter, req *http.Request
 	} else if err != nil {
 		writeJSON(out, http.StatusConflict, map[string]string{"error": "series proposal could not be changed"})
 	} else if req.URL.Path == "/api/series-add/live-confirm-add" {
-		w.dispatchLiveSeriesAdd(out, req, proposal, sessionRef, endpointRef, draft)
+		w.dispatchLiveSeriesAdd(out, req, proposal, sessionRef, endpointRef, draft, auditBeforeCheck)
 	}
 }
 
 func (w *Web) dispatchLiveSeriesAdd(out http.ResponseWriter, req *http.Request, proposal store.ApprovalProposal,
-	sessionRef, endpointRef string, draft *sonarr.SeriesAddRequest) {
+	sessionRef, endpointRef string, draft *sonarr.SeriesAddRequest, auditBeforeCheck int64) {
 	attemptID, err := randomToken()
 	if err != nil {
 		w.seriesAddReply(out, req, http.StatusInternalServerError, map[string]string{"error": "could not prepare dispatch"})
@@ -567,7 +578,7 @@ func (w *Web) dispatchLiveSeriesAdd(out http.ResponseWriter, req *http.Request, 
 			return errSessionInvalid
 		}
 		if w.defaultSeriesAdds {
-			return w.approvals.ClaimDefaultSeriesAdd(req.Context(), proposal.ID, attemptID, sessionRef, endpointRef, evidence, check)
+			return w.approvals.ClaimDefaultSeriesAdd(req.Context(), proposal.ID, attemptID, sessionRef, endpointRef, evidence, check, auditBeforeCheck)
 		}
 		return w.approvals.ClaimSeriesAdd(req.Context(), proposal.ID, attemptID, sessionRef, endpointRef, evidence, check)
 	})

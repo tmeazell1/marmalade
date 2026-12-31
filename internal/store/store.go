@@ -871,20 +871,29 @@ func (s *Store) ClaimSeriesAdd(ctx context.Context, id, attemptID, actorSessionR
 
 func (s *Store) claimSeriesAddBound(ctx context.Context, id, attemptID, actorSessionRef, endpointRef string,
 	evidence approval.Evidence, authorize func() (time.Time, bool)) error {
-	return s.claimSeriesAddMode(ctx, id, attemptID, actorSessionRef, endpointRef, evidence, authorize, false)
+	return s.claimSeriesAddMode(ctx, id, attemptID, actorSessionRef, endpointRef, evidence, authorize, false, 0)
+}
+
+// SeriesAddAuditWatermark identifies events recorded before a fresh Sonarr check.
+func (s *Store) SeriesAddAuditWatermark(ctx context.Context) (int64, error) {
+	var watermark int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM approval_audit`).Scan(&watermark); err != nil {
+		return 0, fmt.Errorf("could not read series-add audit watermark: %w", err)
+	}
+	return watermark, nil
 }
 
 // ClaimDefaultSeriesAdd allows successive targets while retaining durable attempt barriers.
 func (s *Store) ClaimDefaultSeriesAdd(ctx context.Context, id, attemptID, actorSessionRef, endpointRef string,
-	evidence approval.Evidence, authorize func() (time.Time, bool)) error {
-	if !validSeriesEndpointReference(endpointRef) {
+	evidence approval.Evidence, authorize func() (time.Time, bool), auditBeforeCheck int64) error {
+	if !validSeriesEndpointReference(endpointRef) || auditBeforeCheck < 0 {
 		return fmt.Errorf("invalid series-add endpoint reference")
 	}
-	return s.claimSeriesAddMode(ctx, id, attemptID, actorSessionRef, endpointRef, evidence, authorize, true)
+	return s.claimSeriesAddMode(ctx, id, attemptID, actorSessionRef, endpointRef, evidence, authorize, true, auditBeforeCheck)
 }
 
 func (s *Store) claimSeriesAddMode(ctx context.Context, id, attemptID, actorSessionRef, endpointRef string,
-	evidence approval.Evidence, authorize func() (time.Time, bool), general bool) error {
+	evidence approval.Evidence, authorize func() (time.Time, bool), general bool, auditBeforeCheck int64) error {
 	if !boundedApprovalRef(attemptID) || !boundedApprovalRef(actorSessionRef) || authorize == nil {
 		return fmt.Errorf("invalid series-add claim")
 	}
@@ -926,10 +935,16 @@ func (s *Store) claimSeriesAddMode(ctx context.Context, id, attemptID, actorSess
 			return fmt.Errorf("series additions are disabled or bound to another endpoint")
 		}
 		var previous int
+		// A same-target acceptance must predate the fresh Sonarr check, not merely this claim.
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM approval_attempts a
 			JOIN approval_proposals p ON p.id = a.proposal_id
-			WHERE p.action = ? AND (p.target_ref = ? OR a.state IN (?, ?))`,
-			SonarrSeriesAddLiveAction, target, string(approval.Dispatching), string(approval.Unknown)).Scan(&previous); err != nil {
+			WHERE p.action = ? AND (a.state IN (?, ?) OR (p.target_ref = ? AND
+				(a.state != ? OR NOT EXISTS (
+					SELECT 1 FROM approval_audit e WHERE e.attempt_id = a.id
+					AND e.to_state = ? AND e.id <= ?
+				))))`,
+			SonarrSeriesAddLiveAction, string(approval.Dispatching), string(approval.Unknown),
+			target, string(approval.Accepted), string(approval.Accepted), auditBeforeCheck).Scan(&previous); err != nil {
 			return fmt.Errorf("could not check previous series-add attempts: %w", err)
 		}
 		if previous != 0 {

@@ -72,9 +72,10 @@ The add queues a refresh and disk scan; other Sonarr settings can still cause
 activity. Unknown outcomes require checking Sonarr manually; never retry
 automatically. The model can prepare, but cannot confirm, the live operation.
 
-The database permits successive confirmed additions for different TVDB IDs
-after an accepted outcome. A previously attempted target cannot be attempted
-again, and an in-flight or unknown series outcome blocks further dispatches.
+After an accepted outcome, a previously added series can be added again with
+a new confirmation if a fresh Sonarr check shows it is absent. An in-flight
+or unknown series outcome still blocks further dispatches, including retries.
+Concurrent attempts that finish after the Sonarr check also block a stale retry.
 There is currently no CLI to reconcile unknown outcomes. These barriers cannot
 protect against direct Sonarr writes, other applications, other state databases,
 or restoring an older backup. External writers can race

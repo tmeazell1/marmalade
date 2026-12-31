@@ -281,6 +281,7 @@ func (w *Web) handleChat(out http.ResponseWriter, req *http.Request) {
 	}
 	ctx := req.Context()
 	var pending *seriesProposalResult
+	alreadyManaged := false
 	if w.defaultSeriesAdds && w.approvals != nil && w.sonarr != nil && w.redact != nil && w.seriesKey != "" {
 		ctx = tools.WithSeriesAddRequest(ctx, func(ctx context.Context, tvdbID int) (tools.SeriesAddCandidate, error) {
 			if pending != nil {
@@ -292,6 +293,7 @@ func (w *Web) handleChat(out http.ResponseWriter, req *http.Request) {
 			}
 			proposal, _, err := w.createSeriesProposal(req.WithContext(ctx), settings, true)
 			if err != nil {
+				alreadyManaged = errors.Is(err, errSeriesAlreadyManaged)
 				return tools.SeriesAddCandidate{}, err
 			}
 			pending = &proposal
@@ -300,6 +302,10 @@ func (w *Web) handleChat(out http.ResponseWriter, req *http.Request) {
 	}
 	answer, traces, err := w.session.AskWithTrace(ctx, tools.Admin, input.Message)
 	if err != nil {
+		if alreadyManaged {
+			w.seriesAddReply(out, req, http.StatusOK, map[string]any{"answer": "This series is already in Sonarr.", "tools": traces})
+			return
+		}
 		w.seriesAddReply(out, req, http.StatusBadGateway, map[string]any{"error": err.Error(), "tools": traces, "answer": answer})
 		return
 	}
@@ -640,14 +646,14 @@ const webPage = `{{define "chat"}}<!doctype html>
 <script nonce="{{.}}">
 const token={{.}},messages=document.getElementById("messages"),input=document.getElementById("input"),send=document.getElementById("send"),clear=document.getElementById("clear"),logout=document.getElementById("logout");
 function add(who,text){const p=document.createElement("div");p.className="entry";p.textContent=who+": "+text;messages.appendChild(p)}
-async function post(path,data){const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-Marmalade-Token":token},body:JSON.stringify(data)});if(r.status===401){location.reload();throw new Error("Sign in required")}const d=await r.json();if(!r.ok)throw Object.assign(new Error(d.error||"Request failed"),{tools:d.tools,answer:d.answer});return d}
+async function post(path,data){const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-Marmalade-Token":token},body:JSON.stringify(data)});if(r.status===401){location.reload();throw new Error("Sign in required")}const d=await r.json();if(!r.ok)throw Object.assign(new Error(d.error||"Request failed"),{tools:d.tools,answer:d.answer,code:d.code});return d}
 send.onclick=async()=>{const text=input.value.trim();if(!text)return;input.value="";add("You",text);send.disabled=true;clear.disabled=true;try{const d=await post("/api/chat",{message:text});add("Marmalade",d.answer);if(d.confirmation)seriesConfirmation(d.confirmation)}catch(e){if(e.answer)add("Marmalade",e.answer);add("Error",e.message)}finally{send.disabled=false;clear.disabled=false}};
 clear.onclick=async()=>{clear.disabled=true;send.disabled=true;try{await post("/api/reset",{});messages.replaceChildren()}catch(e){add("Error",e.message)}finally{clear.disabled=false;send.disabled=false}};
 logout.onclick=async()=>{try{await post("/api/logout",{});location.reload()}catch(e){add("Error",e.message)}};
 function seriesConfirmation(d){
   const card=document.createElement("section"),question=document.createElement("p"),status=document.createElement("p"),confirm=document.createElement("button"),cancel=document.createElement("button");
   card.className="entry";question.textContent="Add "+d.title+(d.year?" ("+d.year+")":"")+"? Searching for missing episodes may start downloads.";status.setAttribute("role","status");confirm.textContent="Add series";cancel.textContent="Cancel";card.append(question,confirm,cancel,status);messages.appendChild(card);
-  async function decide(action){confirm.disabled=true;cancel.disabled=true;status.textContent="Working...";try{const result=await post("/api/series-add/"+action,{proposal_id:d.proposal_id});status.textContent=result.status==="accepted"?"Sonarr accepted the addition; downloads and import are not yet confirmed.":result.status==="unknown"?"The outcome is unknown. Check Sonarr before trying again.":"Cancelled; nothing was added."}catch(e){status.textContent=action==="live-confirm-add"?"Could not confirm the outcome. Check Sonarr before trying again. "+e.message:e.message;if(action==="live-cancel"){confirm.disabled=false;cancel.disabled=false}}}
+  async function decide(action){confirm.disabled=true;cancel.disabled=true;status.textContent="Working...";try{const result=await post("/api/series-add/"+action,{proposal_id:d.proposal_id});status.textContent=result.status==="accepted"?"Sonarr accepted the addition; downloads and import are not yet confirmed.":result.status==="unknown"?"The outcome is unknown. Check Sonarr before trying again.":"Cancelled; nothing was added."}catch(e){status.textContent=e.code==="series_already_exists"?e.message:action==="live-confirm-add"?"Could not confirm the outcome. Check Sonarr before trying again. "+e.message:e.message;if(action==="live-cancel"){confirm.disabled=false;cancel.disabled=false}}}
   confirm.onclick=()=>decide("live-confirm-add");cancel.onclick=()=>decide("live-cancel");
 }
 const approvalItem=document.getElementById("approvalItem"),propose=document.getElementById("propose"),approvalStatus=document.getElementById("approvalStatus");
