@@ -17,6 +17,39 @@ import (
 	"github.com/tmeazell1/marmalade/internal/store"
 )
 
+func TestAdditionsDisableStopsPendingActionsWithoutServiceConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	state, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = state.Close() }()
+	ctx := context.Background()
+	endpoint := strings.Repeat("a", 64)
+	if err := state.EnableDefaultSeriesAdds(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	proposal := store.ApprovalProposal{ID: "pending", Action: store.SonarrSeriesAddLiveAction,
+		TargetRef: "sonarr:tvdb:123", PreviewJSON: `{}`, CreatorSessionRef: "owner",
+		State: approval.Proposed, CreatedAt: now, ExpiresAt: now.Add(time.Minute)}
+	if err := state.CreateLiveSeriesProposalChecked(ctx, proposal, func() (time.Time, bool) { return now, true }); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENAI_MONTHLY_BUDGET_USD", "invalid")
+	var out, errOut strings.Builder
+	if code := runIO(ctx, []string{"additions", "--disable", "--state-db", path}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("disable failed: %d %s", code, errOut.String())
+	}
+	saved, err := state.GetProposal(ctx, proposal.ID)
+	if err != nil || saved.State != approval.Expired || !strings.Contains(out.String(), "disabled") {
+		t.Fatalf("pending proposal survived kill switch: %+v %v", saved, err)
+	}
+	if code := runIO(ctx, []string{"additions", "--disable", "--confirm", "--state-db", path}, strings.NewReader(""), &out, &errOut); code != 2 {
+		t.Fatalf("conflicting disable/review flags accepted: %d", code)
+	}
+}
+
 func TestAdditionsCommandWithNothingStuck(t *testing.T) {
 	var out, errOut strings.Builder
 	code := runAdditions(context.Background(), config.Config{}, httpclient.New(nil),

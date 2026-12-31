@@ -20,6 +20,41 @@ import (
 	"github.com/tmeazell1/marmalade/internal/store"
 )
 
+func TestResolveHouseholdSeriesRequiresOneExactTitleAndYear(t *testing.T) {
+	for _, tc := range []struct {
+		name, title, response string
+		year                  int
+		want                  int
+	}{
+		{"unique", "Jury Duty", `[{"title":"Jury Duty","year":2023,"tvdbId":123},{"title":"Jury Duty","year":1995,"tvdbId":456}]`, 2023, 123},
+		{"case insensitive", "jury duty", `[{"title":"Jury Duty","year":2023,"tvdbId":123}]`, 2023, 123},
+		{"ambiguous", "Jury Duty", `[{"title":"Jury Duty","year":2023,"tvdbId":123},{"title":"Jury Duty","year":2023,"tvdbId":456}]`, 2023, 0},
+		{"wrong year", "Jury Duty", `[{"title":"Jury Duty","year":1995,"tvdbId":123}]`, 2023, 0},
+		{"partial title", "Jury", `[{"title":"Jury Duty","year":2023,"tvdbId":123}]`, 2023, 0},
+		{"invalid candidate", "Jury Duty", `[{"title":"Jury Duty","year":2023,"tvdbId":0}]`, 2023, 0},
+		{"path", "/private/path", `[]`, 2023, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/api/v3/series/lookup" || r.URL.Query().Get("term") != tc.title {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+				}
+				_, _ = fmt.Fprint(w, tc.response)
+			}))
+			defer server.Close()
+			client, err := sonarr.New(config.Service{URL: server.URL, APIKey: "fake-key"}, httpclient.New(nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			web := &Web{sonarr: client}
+			got, err := web.resolveHouseholdSeries(context.Background(), tc.title, tc.year)
+			if got != tc.want || (err != nil) != (tc.want == 0) {
+				t.Fatalf("got %d, %v; want %d", got, err, tc.want)
+			}
+		})
+	}
+}
+
 type seriesPreviewFixture struct {
 	url       string
 	mu        sync.RWMutex

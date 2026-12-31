@@ -925,15 +925,11 @@ reviewed with `marmalade additions [--confirm]`. The
 episode-refresh gates, movie addition and existing-series episode requests
 remain separate.
 
-**Current implementation, not the target:** `serve` does not attach the
-separate family prototype. That prototype currently has distinct family
-sessions, a `TierRead` curated-catalog tool, and no family write access; its
-catalog is not live availability. It has useful session synchronization,
-rate limits, privacy-safe errors, and synthetic tests, but its unsalted
-in-memory password hashes, global lockout, bearer cookies, and per-process
-limits are not a production household identity/deployment solution. Keep it
-unwired while adapting or replacing it for the unified design; do not imply
-that these plan changes enable household access or live writes today.
+**Phase 4 baseline:** the separate family prototype had distinct sessions, a
+curated-catalog tool, and no family write access. Phase 5 adapts its session
+synchronization, rate limits, privacy-safe errors, and synthetic tests. The
+experimental household mode described in 5.3 is loopback-only and is not
+approved for remote family access.
 
 The existing loopback/terminal chat can now use a read-only Sonarr catalog
 lookup to find series candidates by title and compare their TVDB IDs with
@@ -1085,7 +1081,7 @@ Checklist (record results in the runbook; nothing here is assumed):
   Linux Go binary runs. Marmalade uses a pure-Go SQLite driver, so a
   `CGO_ENABLED=0` cross-build from Windows should work; confirm by running the
   tests and `marmalade check` on the slot.
-- [ ] Assigned port range (`assigned-ports-command`) and which port Marmalade
+- [ ] Assigned port range (`app-ports free`) and which port Marmalade
   will use. Do not use a port outside the range.
 - [ ] A `systemctl --user` service starts at login or boot, restarts on failure,
   and **survives SSH logout and slot restart**. Whether the slot honors
@@ -1107,6 +1103,18 @@ Checklist (record results in the runbook; nothing here is assumed):
   limits and unguessable secrets, and ask Ultra support if needed.
 - [ ] Optional: whether a private-network option (for example a userspace VPN)
   is permitted and practical for every family device.
+
+**Checklist started 2026-12-30:** Ultra's generic software and assigned-ports
+guides describe user-level custom applications and `app-ports free`; neither
+establishes that this particular slot supports the proposed deployment.
+Architecture, free assigned ports, user-systemd status, and quota have been
+requested from the owner. No slot results or access-model decision have been
+received yet. Copy a matching Linux test binary only after the
+architecture is known; do not expose the current loopback UI. CGO-disabled
+Linux application and store-test binaries were cross-built for amd64 and arm64
+in the session workspace. The amd64 binaries ran against synthetic data in a
+network-disabled Linux container; neither architecture has been tested on the
+slot, and the arm64 binaries have only been cross-compiled.
 
 #### 5.2 Access model options (choose and record)
 
@@ -1130,6 +1138,52 @@ it listens only on `127.0.0.1`, requires a loopback remote address, an exact
 `/api/...` paths; passwords are unsalted SHA-256 hashes held in memory with a
 **global** five-failure lockout; and a single shared agent session serves every
 signed-in browser. Those are not acceptable for the household beta.
+
+**Started:** the family prototype now hashes its in-memory passwords
+with salted bcrypt and rejects passwords longer than bcrypt's 72-byte limit.
+The state database also has persistent household accounts and owner commands
+to add, reset, disable, enable, revoke, and list them. Stored-account session
+checks are wired into the experimental `serve --household-loopback` mode;
+the default loopback admin login remains unchanged. All household
+deployment gates below remain open.
+The prototype now shares one in-process conversation between an account's
+active sessions, serializes its chats and resets, and clears that account's
+stored family history without deleting another account's history. The latest
+100 saved exchanges are displayed only to their account after sign-in, but are
+not yet restored into the model's context.
+An account-aware series-dispatch claim now checks the current credential
+version and requester label inside the existing database transaction, including
+label collisions. A prototype helper derives the requester from the signed-in
+session rather than a request field.
+Account creation now rejects names that cannot produce an unambiguous
+requester label, so this limitation is reported before an invite is issued.
+An isolated household media registry can now search candidate titles and years,
+report quota without configuration details, and request a confirmation through
+a turn-scoped callback. It excludes service IDs, paths and administrative tools.
+It can also search tracked series and streaming-library series or movies, and
+list a tracked season's episodes by title and year, and report a privacy-safe
+series download queue, without exposing service IDs, release filenames or
+paths. A listing or reported file does not establish that it is playable;
+broader household reads remain open.
+A separate loopback-only prototype now connects that registry to account-bound
+proposal and confirmation handling. It resolves exact title and year, derives
+the requester from the session before tagging, and checks the account again
+inside the durable dispatch claim. Fake-Sonarr tests cover account isolation,
+spoofed requesters, replay and one-confirmation adds. The separate loopback mode
+serves only the household interface and is not safe for public access; the full set of household
+read questions and the remaining deployment safeguards below remain open.
+Stored-account prototypes now enforce account-scoped login lockouts, a shared
+32-turn in-process concurrency cap, and 100 messages per account per UTC day
+in SQLite. Counts survive restart and are pruned after seven days. Per-IP
+limiting is implemented in the prototype, but deployment depends on verifying
+the trusted-proxy client address and isolation.
+The owner's process logs warn at 80% of the monthly model budget for settled
+spending and separately for spending plus unsettled reservations. This is not a
+phone notification. Budget-denied and other model failures have separate,
+plain-language household messages.
+The prototype has larger touch targets and a distinct confirmation card; a
+local narrow-viewport browser check exercised sign-in and an interrupted
+confirmation with synthetic responses. Real-phone checks remain open.
 
 - [ ] **Public origin and proxy trust.** Configure one exact public HTTPS origin.
   Check `Host`/`Origin`/CSRF against it, and trust forwarded headers only from

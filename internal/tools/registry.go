@@ -35,7 +35,13 @@ const (
 )
 
 var familyAllowlist = map[string]bool{
-	"check_family_title": true,
+	"check_family_title":       true,
+	"get_storage_space":        true,
+	"lookup_series_candidates": true,
+	"search_titles":            true,
+	"get_season_episodes":      true,
+	"get_download_queue":       true,
+	"add_series":               true,
 }
 
 type Definition struct {
@@ -62,6 +68,7 @@ type Registry struct {
 	// minFreePercent is the floor below which series additions are refused.
 	minFreePercent float64
 	familyOnly     bool
+	householdMedia bool
 	familyUsers    map[string]bool
 	// ceiling is the highest permission tier that may be listed or executed.
 	ceiling Tier
@@ -117,11 +124,14 @@ func New(cfg config.Config, http *httpclient.Client) (*Registry, error) {
 func (r *Registry) Redact(text string) string { return r.redact(text) }
 
 // IsFamilyCatalog reports whether the registry is restricted to curated family data.
-func (r *Registry) IsFamilyCatalog() bool { return r.familyOnly }
+func (r *Registry) IsFamilyCatalog() bool { return r.familyOnly && !r.householdMedia }
+
+// IsHouseholdMedia reports whether the registry uses the household media boundary.
+func (r *Registry) IsHouseholdMedia() bool { return r.familyOnly && r.householdMedia }
 
 // HasFamilyUser reports whether a family identity has an explicit catalog.
 func (r *Registry) HasFamilyUser(userID string) bool {
-	return r.familyOnly && r.familyUsers[userID]
+	return r.IsFamilyCatalog() && r.familyUsers[userID]
 }
 
 func (r *Registry) Definitions(role Role) []Definition {
@@ -146,8 +156,12 @@ func (r *Registry) Definitions(role Role) []Definition {
 
 // DefinitionsForContext exposes the add request only to an authorized web turn.
 func (r *Registry) DefinitionsForContext(ctx context.Context, role Role) []Definition {
+	if role == Family && r.householdMedia && familyUser(ctx) == "" {
+		return nil
+	}
 	result := r.Definitions(role)
-	if role == Admin && !r.familyOnly && seriesAddRequest(ctx) != nil {
+	if (role == Admin && !r.familyOnly && seriesAddRequest(ctx) != nil) ||
+		(role == Family && r.householdMedia && familyUser(ctx) != "" && householdSeriesRequest(ctx) != nil) {
 		if tool, ok := r.entries["add_series"]; ok && tool.tier == TierApprove && !r.permitted(tool) {
 			def := tool.definition
 			def.Parameters = bytes.Clone(def.Parameters)
@@ -166,11 +180,15 @@ func (r *Registry) Execute(ctx context.Context, role Role, name string, args jso
 	if role == Family && !familyAllowlist[name] {
 		return nil, fmt.Errorf("tool access denied")
 	}
+	if role == Family && r.householdMedia && familyUser(ctx) == "" {
+		return nil, fmt.Errorf("tool access denied")
+	}
 	tool, ok := r.entries[name]
 	if !ok {
 		return nil, fmt.Errorf("unknown tool")
 	}
-	if !r.permitted(tool) && !(role == Admin && name == "add_series" && tool.tier == TierApprove && seriesAddRequest(ctx) != nil) {
+	if !r.permitted(tool) && !(role == Admin && name == "add_series" && tool.tier == TierApprove && seriesAddRequest(ctx) != nil) &&
+		!(role == Family && r.householdMedia && name == "add_series" && tool.tier == TierApprove && householdSeriesRequest(ctx) != nil) {
 		return nil, fmt.Errorf("tool not permitted by policy")
 	}
 	if len(args) == 0 || len(args) > maxArguments {

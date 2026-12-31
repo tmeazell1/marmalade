@@ -70,6 +70,7 @@ type options struct {
 	confirmLiveSeries  bool
 	liveSeriesTVDBID   int
 	disableLiveSeries  bool
+	householdLoopback  bool
 
 	interval, stallAfter     time.Duration
 	notify, once, testNotify bool
@@ -77,9 +78,12 @@ type options struct {
 	healthAddr               string
 	metricsAddr              string
 	trace                    bool
+
+	addUser, resetUser, disableUser, enableUser, revokeUser string
+	listUsers                                               bool
 }
 
-var commands = []string{"check", "audit", "chat", "serve", "watch", "budget", "eval", "additions"}
+var commands = []string{"check", "audit", "chat", "serve", "watch", "budget", "eval", "additions", "users"}
 
 func parseOptions(command string, args []string, errOut io.Writer) (options, bool) {
 	var o options
@@ -89,6 +93,14 @@ func parseOptions(command string, args []string, errOut io.Writer) (options, boo
 	flags.StringVar(&o.configPath, "config", "", "optional YAML configuration path")
 	flags.BoolVar(&o.trace, "trace", false, "write privacy-bounded local trace spans to stderr")
 	switch command {
+	case "users":
+		flags.StringVar(&o.statePath, "state-db", "", "state database path (default: user configuration directory)")
+		flags.StringVar(&o.addUser, "add", "", "add a household account by name")
+		flags.StringVar(&o.resetUser, "reset", "", "reset a household account password")
+		flags.StringVar(&o.disableUser, "disable", "", "disable a household account")
+		flags.StringVar(&o.enableUser, "enable", "", "enable a household account")
+		flags.StringVar(&o.revokeUser, "revoke", "", "advance the stored account session version (login not yet wired)")
+		flags.BoolVar(&o.listUsers, "list", false, "list household accounts")
 	case "eval":
 		flags.BoolVar(&o.live, "live", false, "send synthetic scenarios to the configured OpenAI model (costs money)")
 		flags.BoolVar(&o.confirm, "confirm", false, "confirm a live run after reviewing its worst-case cost")
@@ -98,6 +110,7 @@ func parseOptions(command string, args []string, errOut io.Writer) (options, boo
 	case "additions":
 		flags.StringVar(&o.statePath, "state-db", "", "history database path (default: user configuration directory)")
 		flags.BoolVar(&o.confirm, "confirm", false, "record what Sonarr lists and unblock series additions")
+		flags.BoolVar(&o.disableLiveSeries, "disable", false, "stop live additions and other live actions")
 	case "audit":
 		flags.BoolVar(&o.jsonOutput, "json", false, "write a JSON report")
 	case "chat", "serve":
@@ -113,6 +126,7 @@ func parseOptions(command string, args []string, errOut io.Writer) (options, boo
 			flags.BoolVar(&o.confirmLiveSeries, "confirm-live-series-add", false, "confirm the live series-add rollout authorization")
 			flags.IntVar(&o.liveSeriesTVDBID, "live-series-tvdb-id", 0, "exact TVDB ID authorized for the live series add")
 			flags.BoolVar(&o.disableLiveSeries, "disable-live-series-add", false, "disable live series additions")
+			flags.BoolVar(&o.householdLoopback, "household-loopback", false, "run the experimental household chat on loopback only")
 		}
 	case "watch":
 		flags.StringVar(&o.statePath, "state-db", "", "findings database path (default: user configuration directory)")
@@ -176,7 +190,7 @@ func (w *synchronizedWriter) Write(p []byte) (int, error) {
 
 func runIO(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) (exitCode int) {
 	if len(args) == 0 || !slices.Contains(commands, args[0]) {
-		report(errOut, "Usage: marmalade check|audit|chat|serve|watch|budget|eval|additions [options]")
+		report(errOut, "Usage: marmalade check|audit|chat|serve|watch|budget|eval|additions|users [options]")
 		return 2
 	}
 	command := args[0]
@@ -226,6 +240,16 @@ func runIO(ctx context.Context, args []string, in io.Reader, out, errOut io.Writ
 			}
 		}()
 	}
+	if command == "users" {
+		return runUsers(ctx, o, out, errOut)
+	}
+	if command == "additions" && o.disableLiveSeries {
+		if o.confirm {
+			report(errOut, "Use --disable and --confirm separately.")
+			return 2
+		}
+		return disableLiveActions(ctx, o, out, errOut)
+	}
 	cfg, err := config.Load(o.configPath, os.LookupEnv)
 	if err != nil {
 		report(errOut, "Configuration error:", err)
@@ -270,12 +294,17 @@ func runIO(ctx context.Context, args []string, in io.Reader, out, errOut io.Writ
 func runChat(ctx context.Context, command string, cfg config.Config, httpClient *httpclient.Client, o options, in io.Reader, out, errOut io.Writer) int {
 	var metrics *telemetry.Metrics
 	if command == "serve" {
-		if len(cfg.WebPassword) < chat.MinPasswordLength {
+		if !o.householdLoopback && len(cfg.WebPassword) < chat.MinPasswordLength {
 			report(errOut, fmt.Sprintf("Set MARMALADE_WEB_PASSWORD (at least %d characters) before running serve.", chat.MinPasswordLength))
 			return 1
 		}
 		if o.port < 1 || o.port > 65535 {
 			report(errOut, "Port must be between 1 and 65535.")
+			return 2
+		}
+		if o.householdLoopback && (o.enableLiveActions || o.confirmLiveActions || o.liveItemID != "" ||
+			o.enableLiveSeries || o.confirmLiveSeries || o.liveSeriesTVDBID != 0) {
+			report(errOut, "The household prototype supports only its default series-add flow.")
 			return 2
 		}
 		if o.metricsAddr != "" {
@@ -361,6 +390,11 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 			return 1
 		}
 		return 0
+	}
+	ledger.WarningLogger = httpClient.Logger
+	if err := ledger.CheckWarning(ctx); err != nil {
+		report(errOut, "Could not check the monthly budget warning:", err)
+		return 1
 	}
 	model := cfg.OpenAIModel
 	if model == "" {
@@ -486,21 +520,6 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 		return 1
 	}
 	defer func() { _ = listener.Close() }()
-	jellyfinClient, err := jellyfin.New(cfg.Jellyfin, httpClient)
-	if err != nil {
-		report(errOut, "Could not initialize Jellyfin approval client:", err)
-		return 1
-	}
-	var handler *chat.Web
-	if o.enableLiveActions {
-		handler, err = chat.NewWebWithLiveTarget(session, listener.Addr(), string(cfg.WebPassword), state, jellyfinClient, o.liveItemID)
-	} else {
-		handler, err = chat.NewWebWithApprovals(session, listener.Addr(), string(cfg.WebPassword), state, jellyfinClient)
-	}
-	if err != nil {
-		report(errOut, "Could not initialize web chat:", err)
-		return 1
-	}
 	if sonarrClient == nil {
 		sonarrClient, err = sonarr.New(cfg.Sonarr, httpClient)
 		if err != nil {
@@ -513,12 +532,31 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 		report(errOut, "MARMALADE_HOUSEHOLD_NAMES:", err)
 		return 1
 	}
-	if defaultSeries {
-		handler, err = chat.NewWebWithDefaultSeriesAdds(handler, sonarrClient, cfg.Redactor())
-	} else if o.enableLiveSeries {
-		handler, err = chat.NewWebWithLiveSeriesTarget(handler, sonarrClient, cfg.Redactor(), o.liveSeriesTVDBID)
+	var handler *chat.Web
+	if o.householdLoopback {
+		handler, err = chat.NewHouseholdSeriesEngine(state, sonarrClient, cfg.Redactor(), defaultSeries)
 	} else {
-		handler, err = chat.NewWebWithSeriesAddPreview(handler, sonarrClient, cfg.Redactor())
+		jellyfinClient, clientErr := jellyfin.New(cfg.Jellyfin, httpClient)
+		if clientErr != nil {
+			report(errOut, "Could not initialize Jellyfin approval client:", clientErr)
+			return 1
+		}
+		if o.enableLiveActions {
+			handler, err = chat.NewWebWithLiveTarget(session, listener.Addr(), string(cfg.WebPassword), state, jellyfinClient, o.liveItemID)
+		} else {
+			handler, err = chat.NewWebWithApprovals(session, listener.Addr(), string(cfg.WebPassword), state, jellyfinClient)
+		}
+		if err != nil {
+			report(errOut, "Could not initialize web chat:", err)
+			return 1
+		}
+		if defaultSeries {
+			handler, err = chat.NewWebWithDefaultSeriesAdds(handler, sonarrClient, cfg.Redactor())
+		} else if o.enableLiveSeries {
+			handler, err = chat.NewWebWithLiveSeriesTarget(handler, sonarrClient, cfg.Redactor(), o.liveSeriesTVDBID)
+		} else {
+			handler, err = chat.NewWebWithSeriesAddPreview(handler, sonarrClient, cfg.Redactor())
+		}
 	}
 	if err != nil {
 		report(errOut, "Could not initialize series preview:", err)
@@ -533,9 +571,33 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 			report(errOut, fmt.Sprintf("Storage gate uses the account quota: %.1f%% free.", float64(free)*100/float64(total)))
 		}
 	}
+	var serveHandler http.Handler = handler
+	if o.householdLoopback {
+		libraryClient, clientErr := jellyfin.New(cfg.Jellyfin, httpClient)
+		if clientErr != nil {
+			report(errOut, "Could not initialize household library client:", clientErr)
+			return 1
+		}
+		familyRegistry, registryErr := tools.NewHouseholdMedia(sonarrClient, registry.StorageQuota(), cfg.MinFreePercent, cfg.Redactor(), libraryClient)
+		if registryErr != nil {
+			report(errOut, "Could not initialize household tools:", registryErr)
+			return 1
+		}
+		familyAgent, agentErr := agent.New(modelClient, familyRegistry, agent.Limits{MaxToolRounds: 3, MaxCallsPerRound: 3, MaxOutputTokens: 1024})
+		if agentErr != nil {
+			report(errOut, "Could not initialize household chat:", agentErr)
+			return 1
+		}
+		familyHandler, familyErr := chat.NewFamilyWebWithHouseholdMedia(listener.Addr(), state, familyAgent, handler, cfg.HistoryDays)
+		if familyErr != nil {
+			report(errOut, "Could not initialize household chat:", familyErr)
+			return 1
+		}
+		serveHandler = familyHandler
+	}
 	serveCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	server := newChatHTTPServer(serveCtx, handler)
+	server := newChatHTTPServer(serveCtx, serveHandler)
 	metricsErrors := make(chan error, 1)
 	if metrics != nil {
 		metricsListener, err := net.Listen("tcp", o.metricsAddr)
@@ -555,7 +617,11 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 		}()
 		report(out, fmt.Sprintf("Metrics endpoint: http://%s/metrics", metricsListener.Addr()))
 	}
-	if _, err := fmt.Fprintf(out, "Local-only admin chat: http://%s (press Ctrl+C to stop)\n", listener.Addr()); err != nil {
+	address := fmt.Sprintf("Local-only admin chat: http://%s", listener.Addr())
+	if o.householdLoopback {
+		address = fmt.Sprintf("Experimental loopback household chat: http://%s/family", listener.Addr())
+	}
+	if _, err := fmt.Fprintf(out, "%s (press Ctrl+C to stop)\n", address); err != nil {
 		report(errOut, "Could not write chat address:", err)
 		return 1
 	}

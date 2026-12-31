@@ -3,18 +3,136 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+
 	"github.com/tmeazell1/marmalade/internal/config"
 	"github.com/tmeazell1/marmalade/internal/httpclient"
+	"github.com/tmeazell1/marmalade/internal/store"
 )
+
+func TestServeHouseholdLoopbackUsesAccountsAndHidesAdmin(t *testing.T) {
+	service := config.Service{URL: "http://127.0.0.1:1", APIKey: "fake-key", Username: "fake-user", Password: "fake-password"}
+	cfg := config.Config{
+		Sonarr: service, Radarr: service, Prowlarr: service, Jellyfin: service,
+		SABnzbd: service, QBittorrent: service, OpenAIKey: "fake-key", OpenAIMonthlyBudgetUSD: 1,
+	}
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.sqlite")
+	state, err := store.Open(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	password := "household-test-password"
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.CreateHouseholdAccount(context.Background(), "Alice", string(hash)); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reservation, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := reservation.Addr().(*net.TCPAddr).Port
+	if err := reservation.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	o := options{port: port, statePath: statePath, budgetPath: filepath.Join(dir, "budget.sqlite"), householdLoopback: true, disableLiveSeries: true}
+	go func() {
+		done <- runChat(ctx, "serve", cfg, httpclient.New(nil), o, strings.NewReader(""), io.Discard, io.Discard)
+	}()
+	defer func() {
+		cancel()
+		if code := <-done; code != 0 {
+			t.Errorf("household server exited %d", code)
+		}
+	}()
+	client := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	address := "http://127.0.0.1:" + strconv.Itoa(port)
+	var page []byte
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); {
+		response, err := client.Get(address + "/family")
+		if err == nil {
+			page, err = io.ReadAll(response.Body)
+			_ = response.Body.Close()
+			if err == nil && response.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	matches := regexp.MustCompile(`const token=("[^"]+")`).FindSubmatch(page)
+	if len(matches) != 2 {
+		t.Fatalf("household sign-in page did not start: %s", page)
+	}
+	var token string
+	if err := json.Unmarshal(matches[1], &token); err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, address+"/family/api/login",
+		strings.NewReader(`{"user_id":"Alice","password":"household-test-password"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Origin", address)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Marmalade-Token", token)
+	response, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("individual login failed: %d", response.StatusCode)
+	}
+	cookies := response.Cookies()
+	if len(cookies) == 0 {
+		t.Fatal("login did not issue a session cookie")
+	}
+	req, err = http.NewRequest(http.MethodPost, address+"/family/api/series-confirm", strings.NewReader(`{"proposal_id":"test"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Origin", address)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Marmalade-Token", token)
+	for _, cookie := range cookies {
+		req.AddCookie(cookie)
+	}
+	response, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("read-only household allowed confirmation: %d", response.StatusCode)
+	}
+	response, err = client.Get(address + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode == http.StatusOK {
+		t.Fatal("admin page was exposed on the household listener")
+	}
+}
 
 func TestServeEnablesDefaultSeriesAddsAndCanDisableThem(t *testing.T) {
 	service := config.Service{URL: "http://127.0.0.1:1", APIKey: "fake-key", Username: "fake-user", Password: "fake-password"}

@@ -2,13 +2,163 @@ package store
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+
 	"github.com/tmeazell1/marmalade/internal/approval"
 )
+
+func TestHouseholdSeriesClaimRequiresCurrentAccount(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	now, endpoint := time.Now().Truncate(time.Millisecond), strings.Repeat("a", 64)
+	hash, err := bcrypt.GenerateFromPassword([]byte("generated-password"), bcrypt.DefaultCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateHouseholdAccount(ctx, "Alice", string(hash)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnableDefaultSeriesAdds(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	seedFutureSeriesProposal(t, s, "series", "sonarr:tvdb:123", now)
+	if err := s.RevokeHouseholdSessions(ctx, "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	claim := func(version int64) error {
+		return s.ClaimDefaultHouseholdSeriesAdd(ctx, "series", "attempt", "owner", endpoint,
+			seriesClaimEvidence(), testClaimTime(now), 0, "added-by-alice",
+			HouseholdActionPrincipal{Name: "Alice", CredentialVersion: version})
+	}
+	if err := claim(1); !errors.Is(err, ErrApprovalSessionExpired) {
+		t.Fatalf("revoked credential claimed dispatch: %v", err)
+	}
+	if err := s.SetHouseholdAccountDisabled(ctx, "Alice", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := claim(3); !errors.Is(err, ErrApprovalSessionExpired) {
+		t.Fatalf("disabled account claimed dispatch: %v", err)
+	}
+	proposal, err := s.GetProposal(ctx, "series")
+	if err != nil || proposal.State != approval.Approved {
+		t.Fatalf("refused claim changed proposal: %+v %v", proposal, err)
+	}
+	if err := s.SetHouseholdAccountDisabled(ctx, "Alice", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClaimDefaultHouseholdSeriesAdd(ctx, "series", "spoofed", "owner", endpoint,
+		seriesClaimEvidence(), testClaimTime(now), 0, "added-by-bob",
+		HouseholdActionPrincipal{Name: "Alice", CredentialVersion: 4}); err == nil {
+		t.Fatal("account claimed an addition for another requester")
+	}
+	if err := claim(4); err != nil {
+		t.Fatalf("current account could not claim dispatch: %v", err)
+	}
+	events, err := s.ApprovalAuditEvents(ctx, "series")
+	if err != nil || len(events) == 0 || events[len(events)-1].Requester != "added-by-alice" {
+		t.Fatalf("requester was not recorded: %+v %v", events, err)
+	}
+}
+
+func TestHouseholdSeriesClaimRejectsAmbiguousRequester(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	now, endpoint := time.Now().Truncate(time.Millisecond), strings.Repeat("a", 64)
+	hash, err := bcrypt.GenerateFromPassword([]byte("generated-password"), bcrypt.DefaultCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateHouseholdAccount(ctx, "Alice Smith", string(hash)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO household_accounts(name, password_hash) VALUES (?, ?)`, "Alice-Smith", string(hash)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnableDefaultSeriesAdds(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	seedFutureSeriesProposal(t, s, "series", "sonarr:tvdb:123", now)
+	err = s.ClaimDefaultHouseholdSeriesAdd(ctx, "series", "attempt", "owner", endpoint,
+		seriesClaimEvidence(), testClaimTime(now), 0, "added-by-alice-smith",
+		HouseholdActionPrincipal{Name: "Alice Smith", CredentialVersion: 1})
+	if err == nil {
+		t.Fatal("ambiguous requester label was accepted")
+	}
+	proposal, err := s.GetProposal(ctx, "series")
+	if err != nil || proposal.State != approval.Approved {
+		t.Fatalf("ambiguous requester changed proposal: %+v %v", proposal, err)
+	}
+}
+
+func TestHouseholdClaimSerializesWithAccountDisable(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	first, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = first.Close() }()
+	second, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = second.Close() }()
+	now, endpoint := time.Now().Truncate(time.Millisecond), strings.Repeat("a", 64)
+	hash, err := bcrypt.GenerateFromPassword([]byte("generated-password"), bcrypt.DefaultCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.CreateHouseholdAccount(ctx, "Alice", string(hash)); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.EnableDefaultSeriesAdds(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	seedFutureSeriesProposal(t, first, "series", "sonarr:tvdb:123", now)
+	started, release := make(chan struct{}), make(chan struct{})
+	var startOnce, releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	authorize := func() (time.Time, bool) {
+		startOnce.Do(func() {
+			close(started)
+			<-release
+		})
+		return now, true
+	}
+	claimed := make(chan error, 1)
+	go func() {
+		claimed <- first.ClaimDefaultHouseholdSeriesAdd(ctx, "series", "attempt", "owner", endpoint,
+			seriesClaimEvidence(), authorize, 0, "added-by-alice",
+			HouseholdActionPrincipal{Name: "Alice", CredentialVersion: 1})
+	}()
+	select {
+	case <-started:
+	case err := <-claimed:
+		t.Fatalf("claim failed before authorization: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("claim did not reach authorization")
+	}
+	disabled := make(chan error, 1)
+	go func() { disabled <- second.SetHouseholdAccountDisabled(ctx, "Alice", true) }()
+	select {
+	case err := <-disabled:
+		t.Fatalf("disable completed during the dispatch transaction: %v", err)
+	case <-time.After(75 * time.Millisecond):
+	}
+	unblock()
+	if err := <-claimed; err != nil {
+		t.Fatalf("authorized claim failed: %v", err)
+	}
+	if err := <-disabled; err != nil {
+		t.Fatalf("disable after claim failed: %v", err)
+	}
+}
 
 func TestDefaultSeriesAddDurableBarriersAcrossHandles(t *testing.T) {
 	ctx := context.Background()

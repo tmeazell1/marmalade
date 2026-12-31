@@ -14,6 +14,14 @@ import (
 func (r *Registry) StorageQuota() addgate.QuotaReader { return r.quota }
 
 func (r *Registry) storageSpace(ctx context.Context, raw json.RawMessage) (any, error) {
+	return r.storageSpaceFor(ctx, raw, false)
+}
+
+func (r *Registry) householdStorageSpace(ctx context.Context, raw json.RawMessage) (any, error) {
+	return r.storageSpaceFor(ctx, raw, true)
+}
+
+func (r *Registry) storageSpaceFor(ctx context.Context, raw json.RawMessage, family bool) (any, error) {
 	if _, err := decode[struct{}](raw); err != nil {
 		return nil, err
 	}
@@ -21,6 +29,9 @@ func (r *Registry) storageSpace(ctx context.Context, raw json.RawMessage) (any, 
 		return observedStatus("ultra", map[string]string{"message": message}, status)
 	}
 	if r.quota == nil {
+		if family {
+			return unavailable(obs.Unsupported, "The account storage quota is not available. Ask the owner for help."), nil
+		}
 		return unavailable(obs.Unsupported, "The account storage quota is not set up, so available space is unknown. Disk figures from Sonarr or Radarr may describe a shared server rather than this account. The owner can set ULTRA_API_URL and ULTRA_API_TOKEN."), nil
 	}
 	free, total, err := r.quota.Quota(ctx)

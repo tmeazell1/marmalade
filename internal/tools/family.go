@@ -17,6 +17,11 @@ func WithFamilyUser(ctx context.Context, userID string) context.Context {
 	return context.WithValue(ctx, familyUserKey{}, userID)
 }
 
+func familyUser(ctx context.Context) string {
+	userID, _ := ctx.Value(familyUserKey{}).(string)
+	return userID
+}
+
 // NewFamilyCatalog creates a family-only registry from explicitly reviewed
 // per-user title lists. The catalog is not a live availability source.
 func NewFamilyCatalog(catalogs map[string][]string, redact func(string) string) (*Registry, error) {

@@ -20,6 +20,7 @@ import (
 	"github.com/tmeazell1/marmalade/internal/approval"
 	"github.com/tmeazell1/marmalade/internal/clients/sonarr"
 	"github.com/tmeazell1/marmalade/internal/store"
+	"github.com/tmeazell1/marmalade/internal/tools"
 )
 
 const reviewedSonarrVersion = "4.0.19.2979"
@@ -88,6 +89,36 @@ func findSeriesAddChoice(choices []seriesAddChoice, id int) (seriesAddChoice, bo
 		}
 	}
 	return seriesAddChoice{}, false
+}
+
+// resolveHouseholdSeries never trusts the model's selection as a service identifier.
+func (w *Web) resolveHouseholdSeries(ctx context.Context, title string, year int) (int, error) {
+	if w.sonarr == nil || title == "" || strings.TrimSpace(title) != title || !utf8.ValidString(title) ||
+		utf8.RuneCountInString(title) > 128 || strings.ContainsAny(title, `/\`) ||
+		strings.IndexFunc(title, unicode.IsControl) >= 0 || year < 0 || year > 9999 {
+		return 0, errors.New("invalid series selection")
+	}
+	items, err := w.sonarr.LookupSeries(ctx, title)
+	if err != nil {
+		return 0, errors.New("could not search for the series")
+	}
+	found := 0
+	for _, item := range items {
+		if item.TVDBID <= 0 || int64(item.TVDBID) > 2147483647 || strings.TrimSpace(item.Title) == "" ||
+			item.Year < 0 || item.Year > 9999 {
+			return 0, errors.New("series search returned an invalid result")
+		}
+		if strings.EqualFold(strings.TrimSpace(item.Title), title) && item.Year == year {
+			if found != 0 {
+				return 0, errors.New("series selection is ambiguous")
+			}
+			found = item.TVDBID
+		}
+	}
+	if found == 0 {
+		return 0, errors.New("series selection was not found")
+	}
+	return found, nil
 }
 
 func (w *Web) defaultSeriesAddInput(ctx context.Context, tvdbID int) (seriesAddInput, error) {
@@ -163,6 +194,7 @@ func prepareSeriesAddRequest(item sonarr.SeriesAddCandidate, input seriesAddInpu
 }
 
 var errSeriesAlreadyManaged = errors.New("series is already listed in Sonarr")
+var errSeriesPaused = errors.New("series additions are paused")
 
 func (w *Web) buildSeriesAddPreview(ctx context.Context, input seriesAddInput) (seriesAddPreview, *sonarr.SeriesAddRequest, error) {
 	if !input.valid() {
@@ -366,7 +398,117 @@ type seriesProposalResult struct {
 	Preview    seriesAddPreview `json:"preview"`
 }
 
+type seriesProposalActor struct {
+	sessionRef string
+	withValid  func(func(func() (time.Time, bool)) error) error
+	household  *store.HouseholdActionPrincipal
+	requester  string
+}
+
+func (w *Web) adminSeriesActor(req *http.Request) seriesProposalActor {
+	return seriesProposalActor{
+		sessionRef: w.auth.sessionRef(req),
+		withValid: func(action func(func() (time.Time, bool)) error) error {
+			return w.auth.withValid(req, action)
+		},
+	}
+}
+
+func seriesActorReply(out http.ResponseWriter, actor seriesProposalActor, status int, data map[string]string) {
+	if actor.household != nil && status >= 400 {
+		switch data["code"] {
+		case "series_already_exists":
+			data = map[string]string{"error": "This series is already in Sonarr.", "code": "series_already_exists"}
+		case "not_added":
+		case "unknown":
+			data = map[string]string{"error": "It is not clear whether the series was added. Do not retry; ask the owner to check.", "code": "unknown"}
+		default:
+			data = map[string]string{"error": "The request could not be completed. Ask the owner for help."}
+		}
+	}
+	err := actor.withValid(func(check func() (time.Time, bool)) error {
+		if _, ok := check(); !ok {
+			return errSessionInvalid
+		}
+		writeJSON(out, status, data)
+		return nil
+	})
+	if err != nil {
+		writeJSON(out, http.StatusUnauthorized, map[string]string{"error": "sign in required"})
+	}
+}
+
+type householdSeriesSelection struct {
+	title string
+	year  int
+}
+
+type householdSeriesTurn struct {
+	proposal       *seriesProposalResult
+	alreadyManaged bool
+	blockedReason  string
+	paused         bool
+}
+
+func (w *Web) householdTurn(ctx context.Context, auth *familyAuth, token string) (context.Context, *householdSeriesTurn, error) {
+	if auth == nil || !w.defaultSeriesAdds || w.approvals == nil || w.sonarr == nil || w.redact == nil || w.seriesKey == "" {
+		return nil, nil, errors.New("household series additions are unavailable")
+	}
+	principal, ok := auth.principalToken(token)
+	if !ok {
+		return nil, nil, errSessionInvalid
+	}
+	actor, err := auth.seriesActor(token)
+	if err != nil {
+		return nil, nil, err
+	}
+	turn := &householdSeriesTurn{}
+	ctx = tools.WithFamilyUser(ctx, principal.userID)
+	ctx = tools.WithHouseholdSeriesRequest(ctx, func(ctx context.Context, title string, year int) error {
+		proposal, _, err := w.prepareHouseholdSeries(ctx, actor, title, year)
+		if err != nil {
+			turn.alreadyManaged = errors.Is(err, errSeriesAlreadyManaged)
+			turn.paused = errors.Is(err, errSeriesPaused)
+			var blocked *addgate.Blocked
+			if errors.As(err, &blocked) {
+				turn.blockedReason = blocked.Reason
+			}
+			return err
+		}
+		turn.proposal = &proposal
+		return nil
+	})
+	return ctx, turn, nil
+}
+
+func (w *Web) prepareHouseholdSeries(ctx context.Context, actor seriesProposalActor, title string, year int) (seriesProposalResult, int, error) {
+	if w.approvals == nil {
+		return seriesProposalResult{}, http.StatusServiceUnavailable, errors.New("series additions are unavailable")
+	}
+	enabled, err := w.approvals.DefaultSeriesAddsEnabled(ctx, w.seriesEndpointRef)
+	if err != nil {
+		return seriesProposalResult{}, http.StatusServiceUnavailable, errors.New("could not check series additions")
+	}
+	if !enabled {
+		return seriesProposalResult{}, http.StatusConflict, errSeriesPaused
+	}
+	id, err := w.resolveHouseholdSeries(ctx, title, year)
+	if err != nil {
+		return seriesProposalResult{}, http.StatusConflict, err
+	}
+	input, err := w.defaultSeriesAddInput(ctx, id)
+	if err != nil {
+		return seriesProposalResult{}, http.StatusConflict, err
+	}
+	return w.createSeriesProposalFor(ctx, input, true, actor, &householdSeriesSelection{title: title, year: year})
+}
+
 func (w *Web) createSeriesProposal(req *http.Request, input seriesAddInput, live bool) (seriesProposalResult, int, error) {
+	actor := w.adminSeriesActor(req)
+	return w.createSeriesProposalFor(req.Context(), input, live, actor, nil)
+}
+
+func (w *Web) createSeriesProposalFor(ctx context.Context, input seriesAddInput, live bool, actor seriesProposalActor, selection *householdSeriesSelection) (seriesProposalResult, int, error) {
 	fail := func(status int, message string) (seriesProposalResult, int, error) {
 		return seriesProposalResult{}, status, errors.New(message)
 	}
@@ -384,12 +526,15 @@ func (w *Web) createSeriesProposal(req *http.Request, input seriesAddInput, live
 			return fail(http.StatusForbidden, "live series target is not authorized or search is enabled")
 		}
 	}
-	preview, draft, err := w.buildSeriesAddPreview(req.Context(), input)
+	preview, draft, err := w.buildSeriesAddPreview(ctx, input)
 	if err != nil {
 		if errors.Is(err, errSeriesAlreadyManaged) {
 			return seriesProposalResult{}, http.StatusConflict, errSeriesAlreadyManaged
 		}
 		return fail(http.StatusBadGateway, "could not prepare series proposal")
+	}
+	if selection != nil && (!strings.EqualFold(preview.Title, selection.title) || preview.Year != selection.year) {
+		return fail(http.StatusConflict, "series selection changed; search again")
 	}
 	if draft == nil {
 		return fail(http.StatusUnprocessableEntity, "Sonarr version is not supported for series proposals")
@@ -398,7 +543,7 @@ func (w *Web) createSeriesProposal(req *http.Request, input seriesAddInput, live
 		if !draft.ValidForInitialAdd() {
 			return fail(http.StatusUnprocessableEntity, "series settings are not supported for a live add")
 		}
-		if err := w.checkSeriesStorage(req.Context(), draft); err != nil {
+		if err := w.checkSeriesStorage(ctx, draft); err != nil {
 			return seriesProposalResult{}, http.StatusConflict, err
 		}
 		preview = liveSeriesPreview(preview)
@@ -415,9 +560,11 @@ func (w *Web) createSeriesProposal(req *http.Request, input seriesAddInput, live
 	if err != nil {
 		return fail(http.StatusInternalServerError, "could not prepare series proposal")
 	}
-	sessionRef := w.auth.sessionRef(req)
 	var result seriesProposalResult
-	err = w.auth.withValid(req, func(check func() (time.Time, bool)) error {
+	if actor.sessionRef == "" || actor.withValid == nil {
+		return fail(http.StatusUnauthorized, "sign in required")
+	}
+	err = actor.withValid(func(check func() (time.Time, bool)) error {
 		created, valid := check()
 		if !valid {
 			return errSessionInvalid
@@ -428,14 +575,14 @@ func (w *Web) createSeriesProposal(req *http.Request, input seriesAddInput, live
 		}
 		proposal := store.ApprovalProposal{
 			ID: id, Action: action, TargetRef: fmt.Sprintf("sonarr:tvdb:%d", input.TVDBID),
-			PreviewJSON: string(raw), CreatorSessionRef: sessionRef, State: approval.Proposed,
+			PreviewJSON: string(raw), CreatorSessionRef: actor.sessionRef, State: approval.Proposed,
 			CreatedAt: created, ExpiresAt: created.Add(5 * time.Minute),
 		}
 		var err error
 		if live {
-			err = w.approvals.CreateLiveSeriesProposalChecked(req.Context(), proposal, check)
+			err = w.approvals.CreateLiveSeriesProposalChecked(ctx, proposal, check)
 		} else {
-			err = w.approvals.CreateProposalChecked(req.Context(), proposal, check)
+			err = w.approvals.CreateProposalChecked(ctx, proposal, check)
 		}
 		if err != nil {
 			return err
@@ -454,10 +601,6 @@ func (w *Web) createSeriesProposal(req *http.Request, input seriesAddInput, live
 }
 
 func (w *Web) handleSeriesAddDecision(out http.ResponseWriter, req *http.Request) {
-	if w.approvals == nil {
-		writeJSON(out, http.StatusServiceUnavailable, map[string]string{"error": "proposal storage unavailable"})
-		return
-	}
 	var input struct {
 		ProposalID string `json:"proposal_id"`
 		Requester  string `json:"requester"`
@@ -465,36 +608,71 @@ func (w *Web) handleSeriesAddDecision(out http.ResponseWriter, req *http.Request
 	if !decodeBody(out, req, &input) {
 		return
 	}
-	if input.ProposalID == "" || len(input.ProposalID) > 128 {
+	w.decideSeriesAdd(out, req.Context(), w.adminSeriesActor(req), req.URL.Path, input.ProposalID, input.Requester)
+}
+
+func (w *Web) handleHouseholdSeriesConfirm(out http.ResponseWriter, req *http.Request, auth *familyAuth, token string) {
+	var input struct {
+		ProposalID string `json:"proposal_id"`
+	}
+	if !decodeBody(out, req, &input) {
+		return
+	}
+	actor, err := auth.seriesActor(token)
+	if err != nil {
+		writeJSON(out, http.StatusUnauthorized, map[string]string{"error": "sign in required"})
+		return
+	}
+	principal, label, err := auth.seriesRequester(req.Context(), token)
+	if err != nil || actor.household == nil || *actor.household != principal {
+		writeJSON(out, http.StatusUnauthorized, map[string]string{"error": "sign in required"})
+		return
+	}
+	actor.requester = label
+	w.decideSeriesAdd(out, req.Context(), actor, "/api/series-add/live-confirm-add", input.ProposalID, "")
+}
+
+func (w *Web) decideSeriesAdd(out http.ResponseWriter, ctx context.Context, actor seriesProposalActor, operation, proposalID, requester string) {
+	if w.approvals == nil {
+		writeJSON(out, http.StatusServiceUnavailable, map[string]string{"error": "proposal storage unavailable"})
+		return
+	}
+	if proposalID == "" || len(proposalID) > 128 {
 		writeJSON(out, http.StatusBadRequest, map[string]string{"error": "invalid series proposal"})
 		return
 	}
-	sessionRef := w.auth.sessionRef(req)
-	proposal, err := w.approvals.GetProposal(req.Context(), input.ProposalID)
-	live := strings.HasPrefix(req.URL.Path, "/api/series-add/live-")
+	if actor.household != nil && (operation != "/api/series-add/live-confirm-add" || requester != "" || actor.requester == "") {
+		writeJSON(out, http.StatusForbidden, map[string]string{"error": "request not allowed"})
+		return
+	}
+	sessionRef := actor.sessionRef
+	proposal, err := w.approvals.GetProposal(ctx, proposalID)
+	live := strings.HasPrefix(operation, "/api/series-add/live-")
 	expectedAction := store.SonarrSeriesAddAction
 	if live {
 		expectedAction = store.SonarrSeriesAddLiveAction
 	}
 	if errors.Is(err, store.ErrProposalNotFound) || (err == nil && (proposal.Action != expectedAction || proposal.CreatorSessionRef != sessionRef)) {
-		w.seriesAddReply(out, req, http.StatusNotFound, map[string]string{"error": "series proposal not found"})
+		seriesActorReply(out, actor, http.StatusNotFound, map[string]string{"error": "series proposal not found"})
 		return
 	}
 	if err != nil {
-		w.seriesAddReply(out, req, http.StatusServiceUnavailable, map[string]string{"error": "series proposal storage unavailable"})
+		seriesActorReply(out, actor, http.StatusServiceUnavailable, map[string]string{"error": "series proposal storage unavailable"})
 		return
 	}
 	// Validate before changing state so a missing choice can simply be retried.
 	requesterTag := ""
-	sends := req.URL.Path == "/api/series-add/live-dispatch" || req.URL.Path == "/api/series-add/live-confirm-add"
-	if sends && w.household.Configured() {
+	sends := operation == "/api/series-add/live-dispatch" || operation == "/api/series-add/live-confirm-add"
+	if actor.household != nil {
+		requesterTag = actor.requester
+	} else if sends && w.household.Configured() {
 		var known bool
-		if requesterTag, known = w.household.TagLabel(input.Requester); !known {
-			w.seriesAddReply(out, req, http.StatusBadRequest, map[string]string{"error": "Choose who is asking before adding.", "code": "requester_required"})
+		if requesterTag, known = w.household.TagLabel(requester); !known {
+			seriesActorReply(out, actor, http.StatusBadRequest, map[string]string{"error": "Choose who is asking before adding.", "code": "requester_required"})
 			return
 		}
-	} else if input.Requester != "" {
-		w.seriesAddReply(out, req, http.StatusBadRequest, map[string]string{"error": "invalid series proposal"})
+	} else if requester != "" {
+		seriesActorReply(out, actor, http.StatusBadRequest, map[string]string{"error": "invalid series proposal"})
 		return
 	}
 	to, outcome := approval.Cancelled, "cancelled"
@@ -502,40 +680,40 @@ func (w *Web) handleSeriesAddDecision(out http.ResponseWriter, req *http.Request
 	var draft *sonarr.SeriesAddRequest
 	var endpointRef string
 	var auditBeforeCheck int64
-	if req.URL.Path == "/api/series-add/confirm" || req.URL.Path == "/api/series-add/live-approve" ||
-		req.URL.Path == "/api/series-add/live-dispatch" || req.URL.Path == "/api/series-add/live-confirm-add" {
+	if operation == "/api/series-add/confirm" || operation == "/api/series-add/live-approve" ||
+		operation == "/api/series-add/live-dispatch" || operation == "/api/series-add/live-confirm-add" {
 		var snapshot seriesAddSnapshot
 		if json.Unmarshal([]byte(proposal.PreviewJSON), &snapshot) != nil || !snapshot.Input.valid() ||
 			proposal.TargetRef != fmt.Sprintf("sonarr:tvdb:%d", snapshot.Input.TVDBID) {
-			w.seriesAddReply(out, req, http.StatusConflict, map[string]string{"error": "series proposal is invalid"})
+			seriesActorReply(out, actor, http.StatusConflict, map[string]string{"error": "series proposal is invalid"})
 			return
 		}
 		if live {
 			endpointRef, err = w.liveSeriesEndpoint()
 			if err != nil || endpointRef != snapshot.EndpointRef ||
 				(!w.defaultSeriesAdds && (snapshot.Input.TVDBID != w.liveSeriesTVDBID || *snapshot.Input.SearchMissing)) {
-				w.seriesAddReply(out, req, http.StatusConflict, map[string]string{"error": "live series authorization changed; prepare a new proposal"})
+				seriesActorReply(out, actor, http.StatusConflict, map[string]string{"error": "live series authorization changed; prepare a new proposal"})
 				return
 			}
 		}
-		if req.URL.Path == "/api/series-add/live-confirm-add" {
-			defaults, defaultsErr := w.defaultSeriesAddInput(req.Context(), snapshot.Input.TVDBID)
+		if operation == "/api/series-add/live-confirm-add" {
+			defaults, defaultsErr := w.defaultSeriesAddInput(ctx, snapshot.Input.TVDBID)
 			if defaultsErr != nil || !reflect.DeepEqual(defaults, snapshot.Input) {
-				w.seriesAddReply(out, req, http.StatusConflict, map[string]string{"error": "series defaults changed or are unavailable; ask to add the series again"})
+				seriesActorReply(out, actor, http.StatusConflict, map[string]string{"error": "series defaults changed or are unavailable; ask to add the series again"})
 				return
 			}
 		}
-		if w.defaultSeriesAdds && (req.URL.Path == "/api/series-add/live-confirm-add" || req.URL.Path == "/api/series-add/live-dispatch") {
-			auditBeforeCheck, err = w.approvals.SeriesAddAuditWatermark(req.Context())
+		if w.defaultSeriesAdds && (operation == "/api/series-add/live-confirm-add" || operation == "/api/series-add/live-dispatch") {
+			auditBeforeCheck, err = w.approvals.SeriesAddAuditWatermark(ctx)
 			if err != nil {
-				w.seriesAddReply(out, req, http.StatusServiceUnavailable, map[string]string{"error": "could not check previous series additions"})
+				seriesActorReply(out, actor, http.StatusServiceUnavailable, map[string]string{"error": "could not check previous series additions"})
 				return
 			}
 		}
 		var preview seriesAddPreview
-		preview, draft, err = w.buildSeriesAddPreview(req.Context(), snapshot.Input)
+		preview, draft, err = w.buildSeriesAddPreview(ctx, snapshot.Input)
 		if errors.Is(err, errSeriesAlreadyManaged) {
-			w.seriesAddReply(out, req, http.StatusConflict, map[string]string{"error": "This series is already in Sonarr.", "code": "series_already_exists"})
+			seriesActorReply(out, actor, http.StatusConflict, map[string]string{"error": "This series is already in Sonarr.", "code": "series_already_exists"})
 			return
 		}
 		if live {
@@ -547,25 +725,25 @@ func (w *Web) handleSeriesAddDecision(out http.ResponseWriter, req *http.Request
 		}
 		if err != nil || draft == nil || !reflect.DeepEqual(preview, snapshot.Preview) ||
 			!hmac.Equal([]byte(digest), []byte(snapshot.RequestDigest)) || (live && !draft.ValidForInitialAdd()) {
-			w.seriesAddReply(out, req, http.StatusConflict, map[string]string{"error": "series preview changed or is unavailable; prepare a new plan"})
+			seriesActorReply(out, actor, http.StatusConflict, map[string]string{"error": "series preview changed or is unavailable; prepare a new plan"})
 			return
 		}
 		to, outcome = approval.Approved, "approved"
 		evidence = approval.Evidence{AdminSessionValid: true, ExactPreview: true}
 	}
-	if req.URL.Path == "/api/series-add/live-dispatch" {
-		w.dispatchLiveSeriesAdd(out, req, proposal, sessionRef, endpointRef, draft, auditBeforeCheck, requesterTag)
+	if operation == "/api/series-add/live-dispatch" {
+		w.dispatchLiveSeriesAdd(out, ctx, actor, proposal, endpointRef, draft, auditBeforeCheck, requesterTag)
 		return
 	}
-	err = w.auth.withValid(req, func(check func() (time.Time, bool)) error {
+	err = actor.withValid(func(check func() (time.Time, bool)) error {
 		now, valid := check()
 		if !valid {
 			return errSessionInvalid
 		}
-		if err := w.approvals.TransitionProposalChecked(req.Context(), proposal.ID, "", to, sessionRef, outcome, evidence, now, check); err != nil {
+		if err := w.approvals.TransitionProposalChecked(ctx, proposal.ID, "", to, sessionRef, outcome, evidence, now, check); err != nil {
 			return err
 		}
-		if req.URL.Path != "/api/series-add/live-confirm-add" {
+		if operation != "/api/series-add/live-confirm-add" {
 			writeJSON(out, http.StatusOK, map[string]string{"status": outcome})
 		}
 		return nil
@@ -574,8 +752,8 @@ func (w *Web) handleSeriesAddDecision(out http.ResponseWriter, req *http.Request
 		writeJSON(out, http.StatusUnauthorized, map[string]string{"error": "sign in required"})
 	} else if err != nil {
 		writeJSON(out, http.StatusConflict, map[string]string{"error": "series proposal could not be changed"})
-	} else if req.URL.Path == "/api/series-add/live-confirm-add" {
-		w.dispatchLiveSeriesAdd(out, req, proposal, sessionRef, endpointRef, draft, auditBeforeCheck, requesterTag)
+	} else if operation == "/api/series-add/live-confirm-add" {
+		w.dispatchLiveSeriesAdd(out, ctx, actor, proposal, endpointRef, draft, auditBeforeCheck, requesterTag)
 	}
 }
 
@@ -586,19 +764,30 @@ func (w *Web) checkSeriesStorage(ctx context.Context, draft *sonarr.SeriesAddReq
 	return addgate.CheckStorage(ctx, w.sonarr, draft.RootFolderPath, w.minFreePercent)
 }
 
-func (w *Web) dispatchLiveSeriesAdd(out http.ResponseWriter, req *http.Request, proposal store.ApprovalProposal,
-	sessionRef, endpointRef string, draft *sonarr.SeriesAddRequest, auditBeforeCheck int64, requesterTag string) {
+func (w *Web) dispatchLiveSeriesAdd(out http.ResponseWriter, ctx context.Context, actor seriesProposalActor, proposal store.ApprovalProposal,
+	endpointRef string, draft *sonarr.SeriesAddRequest, auditBeforeCheck int64, requesterTag string) {
 	notAdded := func(message string) {
-		w.seriesAddReply(out, req, http.StatusConflict, map[string]string{"error": message, "code": "not_added"})
+		seriesActorReply(out, actor, http.StatusConflict, map[string]string{"error": message, "code": "not_added"})
 	}
 	// Both checks precede the durable claim so a failure cannot leave a blocking attempt.
-	if err := w.checkSeriesStorage(req.Context(), draft); err != nil {
+	if err := w.checkSeriesStorage(ctx, draft); err != nil {
 		notAdded(err.Error())
 		return
 	}
 	tagged := *draft
 	if requesterTag != "" {
-		err := w.auth.withValid(req, func(check func() (time.Time, bool)) error {
+		if actor.household != nil {
+			enabled, err := w.approvals.DefaultSeriesAddsEnabled(ctx, endpointRef)
+			if err != nil {
+				notAdded("Could not check whether additions are enabled. Ask the owner for help.")
+				return
+			}
+			if !enabled {
+				notAdded("Series additions are paused. Ask the owner for help.")
+				return
+			}
+		}
+		err := actor.withValid(func(check func() (time.Time, bool)) error {
 			if _, valid := check(); !valid {
 				return errSessionInvalid
 			}
@@ -608,7 +797,7 @@ func (w *Web) dispatchLiveSeriesAdd(out http.ResponseWriter, req *http.Request, 
 			writeJSON(out, http.StatusUnauthorized, map[string]string{"error": "sign in required"})
 			return
 		}
-		tagID, err := w.sonarr.EnsureTag(req.Context(), requesterTag)
+		tagID, err := w.sonarr.EnsureTag(ctx, requesterTag)
 		if err != nil {
 			notAdded("Could not tag the series for the person asking, so nothing was added. Ask to add it again.")
 			return
@@ -617,7 +806,7 @@ func (w *Web) dispatchLiveSeriesAdd(out http.ResponseWriter, req *http.Request, 
 	}
 	attemptID, err := randomToken()
 	if err != nil {
-		w.seriesAddReply(out, req, http.StatusInternalServerError, map[string]string{"error": "could not prepare dispatch"})
+		seriesActorReply(out, actor, http.StatusInternalServerError, map[string]string{"error": "could not prepare dispatch"})
 		return
 	}
 	evidence := approval.Evidence{
@@ -625,35 +814,41 @@ func (w *Web) dispatchLiveSeriesAdd(out http.ResponseWriter, req *http.Request, 
 		LiveActionsEnabled: true, AllowlistVerified: true, ActorAuthorized: true,
 		RateLimitAvailable: true, AuditAvailable: true,
 	}
-	err = w.auth.withValid(req, func(check func() (time.Time, bool)) error {
+	err = actor.withValid(func(check func() (time.Time, bool)) error {
 		if _, valid := check(); !valid {
 			return errSessionInvalid
 		}
 		if w.defaultSeriesAdds {
-			return w.approvals.ClaimDefaultSeriesAdd(req.Context(), proposal.ID, attemptID, sessionRef, endpointRef, evidence, check, auditBeforeCheck, requesterTag)
+			if actor.household != nil {
+				return w.approvals.ClaimDefaultHouseholdSeriesAdd(ctx, proposal.ID, attemptID, actor.sessionRef, endpointRef, evidence, check, auditBeforeCheck, requesterTag, *actor.household)
+			}
+			return w.approvals.ClaimDefaultSeriesAdd(ctx, proposal.ID, attemptID, actor.sessionRef, endpointRef, evidence, check, auditBeforeCheck, requesterTag)
 		}
-		return w.approvals.ClaimSeriesAdd(req.Context(), proposal.ID, attemptID, sessionRef, endpointRef, evidence, check, requesterTag)
+		if actor.household != nil {
+			return errSessionInvalid
+		}
+		return w.approvals.ClaimSeriesAdd(ctx, proposal.ID, attemptID, actor.sessionRef, endpointRef, evidence, check, requesterTag)
 	})
 	if errors.Is(err, errSessionInvalid) || errors.Is(err, store.ErrApprovalSessionExpired) {
 		writeJSON(out, http.StatusUnauthorized, map[string]string{"error": "sign in required"})
 		return
 	}
 	if err != nil {
-		w.seriesAddReply(out, req, http.StatusConflict, map[string]string{"error": "series dispatch was not authorized, was already attempted, or another dispatch needs review. If this keeps happening, ask the owner to run: marmalade additions"})
+		seriesActorReply(out, actor, http.StatusConflict, map[string]string{"error": "series dispatch was not authorized, was already attempted, or another dispatch needs review. If this keeps happening, ask the owner to run: marmalade additions"})
 		return
 	}
-	_, sendErr := w.sonarr.AddSeries(req.Context(), tagged)
+	_, sendErr := w.sonarr.AddSeries(ctx, tagged)
 	state, outcome := approval.Accepted, "accepted"
 	resultEvidence := approval.Evidence{VerifiedAcceptance: true}
 	if sendErr != nil {
 		state, outcome = approval.Unknown, "unknown"
 		resultEvidence = approval.Evidence{AmbiguousResponse: true}
 	}
-	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(req.Context()), 5*time.Second)
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := w.approvals.TransitionProposal(recordCtx, proposal.ID, attemptID, state, sessionRef, outcome, resultEvidence, time.Now()); err != nil {
-		w.seriesAddReply(out, req, http.StatusInternalServerError, map[string]string{"error": "dispatch outcome could not be recorded; check Sonarr and do not retry"})
+	if err := w.approvals.TransitionProposal(recordCtx, proposal.ID, attemptID, state, actor.sessionRef, outcome, resultEvidence, time.Now()); err != nil {
+		seriesActorReply(out, actor, http.StatusInternalServerError, map[string]string{"error": "dispatch outcome could not be recorded; check Sonarr and do not retry", "code": "unknown"})
 		return
 	}
-	w.seriesAddReply(out, req, http.StatusOK, map[string]string{"status": outcome})
+	seriesActorReply(out, actor, http.StatusOK, map[string]string{"status": outcome})
 }

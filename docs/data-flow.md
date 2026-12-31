@@ -1,14 +1,15 @@
 # Data flow and privacy
 
 This describes what Marmalade stores, logs, and sends, as implemented today.
-Marmalade is read-only against your media services. Everything below applies
-to the loopback prototype; remote or family access is not supported.
+The loopback chat can send a confirmed series addition to Sonarr and may create
+a requester tag; other ordinary chat tools read media services. An experimental
+household interface is available on loopback only; remote access is not supported.
 
 ## What leaves your machine
 
 | Destination | Data | When | Notes |
 | --- | --- | --- | --- |
-| Your media services | API requests with your credentials | `check`, `audit`, `watch`, and chat tool calls | Reads only. The one POST is qBittorrent's session login. |
+| Your media services | API requests with your credentials | `check`, `audit`, `watch`, and chat tool calls | Mostly reads; qBittorrent login and confirmed, enabled Sonarr actions use writes. See [operations.md](operations.md). |
 | OpenAI | System prompt, your messages, up to the last 8 turns (120 KB), tool definitions, and tool results | Each chat model request, and `eval --live` | Tool results are bounded (32 KB each) and have configured secrets redacted. Titles, filenames, paths, and service messages are **not** anonymized. |
 | ntfy | Counts, severity, service name, and problem type only | `watch --notify`, `watch --test-notification` | No titles, paths, or details. Your topic name acts as the secret: use a long random one. |
 
@@ -28,6 +29,18 @@ rely on your Windows profile permissions). Never place these files in the reposi
 | --- | --- | --- |
 | `budget.sqlite` | One row per model request: random request ID, UTC month, model, reserved or settled estimate, provider-reported token counts, settlement source, timestamps | Kept indefinitely: it is the spending record |
 | `state.sqlite` (+ `-wal`, `-shm`) | Open and resolved findings (titles, details), watch runs (run ID, status, error summaries), stall-detection samples, saved chat questions, answers and tool summaries | Resolved findings and runs 30 days, samples 7 days, chat `MARMALADE_HISTORY_DAYS` (default 30; `0` saves nothing and deletes saved history) |
+
+The in-development household account commands also store salted bcrypt password
+hashes, account names, status, and credential versions in `state.sqlite`.
+The generated password is shown once by the command and is not stored in
+plaintext. They are used by the experimental loopback household server, not
+the admin server. That server stores its own per-account chat exchanges when
+history is enabled, plus per-account daily message counts retained for seven
+days. Protect the database and backups accordingly.
+Its family tools send matched series, movie and episode titles to the model
+without service IDs or paths. Series queue results use matched series titles
+rather than release filenames or download IDs. A listing or reported file is
+not proof that it is playable.
 
 When `ULTRA_API_URL` is set, Marmalade sends its token to that endpoint on your
 server and receives the storage quota figures; nothing about media or users is

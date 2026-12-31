@@ -4,16 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+
 	"github.com/tmeazell1/marmalade/internal/agent"
+	"github.com/tmeazell1/marmalade/internal/store"
 	"github.com/tmeazell1/marmalade/internal/tools"
 )
 
@@ -31,10 +36,23 @@ func (s *familyFakeStore) SaveFamilyExchange(_ context.Context, userID, conversa
 	return nil
 }
 
-func (s *familyFakeStore) DeleteFamilyConversation(_ context.Context, userID, conversation string) error {
+func (s *familyFakeStore) FamilyHistory(_ context.Context, userID string) ([]store.FamilyExchange, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.deleted = append(s.deleted, userID+"|"+conversation)
+	result := []store.FamilyExchange{}
+	for _, entry := range s.saved {
+		fields := strings.SplitN(entry, "|", 5)
+		if len(fields) == 5 && fields[0] == userID {
+			result = append(result, store.FamilyExchange{Question: fields[2], Answer: fields[3]})
+		}
+	}
+	return result, nil
+}
+
+func (s *familyFakeStore) DeleteFamilyHistory(_ context.Context, userID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deleted = append(s.deleted, userID)
 	return nil
 }
 
@@ -47,16 +65,43 @@ func (s *familyFakeStore) PurgeFamilyHistory(context.Context, time.Time, int) er
 
 type familyFakeSession struct {
 	fail bool
+	err  error
 }
 
 func (s *familyFakeSession) AskWithTrace(_ context.Context, role tools.Role, text string) (string, []agent.ToolTrace, error) {
 	if role != tools.Family {
 		return "", nil, errors.New("role escalation")
 	}
+	if s.err != nil {
+		return "", nil, s.err
+	}
 	if s.fail {
 		return "", []agent.ToolTrace{{Name: "get_service_health", Source: "admin-host", Status: "failed"}}, errors.New("admin/internal detail")
 	}
 	return "Read-only answer to " + text, []agent.ToolTrace{{Name: "check_family_title", Status: "completed"}}, nil
+}
+
+func TestFamilyBudgetAndOutageMessages(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		code int
+		want string
+	}{
+		{"budget", fmt.Errorf("private detail: %w", agent.ErrBudgetLimit), http.StatusServiceUnavailable, "chat budget"},
+		{"outage", errors.New("fake-secret /private/path"), http.StatusBadGateway, "Try again later"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			web := newFamilyTestWeb(t, &familyFakeStore{})
+			web.factory = func(string) Session { return &familyFakeSession{err: tc.err} }
+			cookie := familySignIn(t, web, "alice", strings.Repeat("a", MinPasswordLength))
+			rec := familyPost(web, "/family/api/chat", `{"message":"Hello"}`, cookie)
+			if rec.Code != tc.code || !strings.Contains(rec.Body.String(), tc.want) ||
+				strings.Contains(rec.Body.String(), "private") || strings.Contains(rec.Body.String(), "fake-secret") {
+				t.Fatalf("unsafe or unclear response: %d %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
 }
 
 func (s *familyFakeSession) Reset(context.Context) error { return nil }
@@ -166,6 +211,50 @@ func TestFamilyDirectAPIAndPrivacyErrorsFailClosed(t *testing.T) {
 	}
 }
 
+func TestFamilyHistoryUsesSignedInAccount(t *testing.T) {
+	state, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = state.Close() }()
+	ctx := context.Background()
+	for _, entry := range []struct{ user, conversation, question string }{
+		{"alice", "alice-old", "Alice private question"},
+		{"bob", "bob-old", "Bob private question"},
+	} {
+		if err := state.SaveFamilyExchange(ctx, entry.user, entry.conversation, entry.question, "answer", "[]", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	web, err := newFamilyWeb(&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8787},
+		[]FamilyIdentity{{ID: "alice", Password: strings.Repeat("a", MinPasswordLength)}, {ID: "bob", Password: strings.Repeat("b", MinPasswordLength)}},
+		func(string) Session { return &familyFakeSession{} }, state, func(s string) string { return s }, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice := familySignIn(t, web, "alice", strings.Repeat("a", MinPasswordLength))
+	bob := familySignIn(t, web, "bob", strings.Repeat("b", MinPasswordLength))
+	rec := familyPost(web, "/family/api/history", `{"user_id":"bob"}`, alice)
+	if rec.Code != http.StatusBadRequest || strings.Contains(rec.Body.String(), "Bob private question") {
+		t.Fatalf("cross-user history request accepted: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = familyPost(web, "/family/api/history", `{}`, alice)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Alice private question") || strings.Contains(rec.Body.String(), "Bob private question") {
+		t.Fatalf("cross-user history exposure: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := familyPost(web, "/family/api/reset", `{}`, alice); rec.Code != http.StatusOK {
+		t.Fatalf("history reset failed: %d", rec.Code)
+	}
+	rec = familyPost(web, "/family/api/history", `{}`, alice)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "Alice private question") {
+		t.Fatalf("Alice history remained: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = familyPost(web, "/family/api/history", `{}`, bob)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Bob private question") {
+		t.Fatalf("Bob history was affected: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestFamilyResetDeletesOnlyOwnedConversation(t *testing.T) {
 	store := &familyFakeStore{}
 	web := newFamilyTestWeb(t, store)
@@ -177,7 +266,7 @@ func TestFamilyResetDeletesOnlyOwnedConversation(t *testing.T) {
 	store.mu.Lock()
 	deleted := append([]string(nil), store.deleted...)
 	store.mu.Unlock()
-	if len(deleted) != 1 || !strings.HasPrefix(deleted[0], "alice|") {
+	if len(deleted) != 1 || deleted[0] != "alice" {
 		t.Fatalf("reset deleted wrong conversation: %v", deleted)
 	}
 	if rec := familyPost(web, "/family/api/chat", `{"message":"Bob remains"}`, bob); rec.Code != http.StatusOK {
@@ -233,6 +322,7 @@ func TestFamilyResetWaitsForInflightChat(t *testing.T) {
 	session := &familyBlockingSession{started: make(chan struct{}), release: make(chan struct{})}
 	web.factory = func(string) Session { return session }
 	cookie := familySignIn(t, web, "alice", strings.Repeat("a", MinPasswordLength))
+	otherCookie := familySignIn(t, web, "alice", strings.Repeat("a", MinPasswordLength))
 	var release sync.Once
 	unblock := func() { release.Do(func() { close(session.release) }) }
 	t.Cleanup(unblock)
@@ -241,7 +331,7 @@ func TestFamilyResetWaitsForInflightChat(t *testing.T) {
 	go func() { chatDone <- familyPost(web, "/family/api/chat", `{"message":"before deletion"}`, cookie) }()
 	<-session.started
 	resetDone := make(chan *httptest.ResponseRecorder, 1)
-	go func() { resetDone <- familyPost(web, "/family/api/reset", `{}`, cookie) }()
+	go func() { resetDone <- familyPost(web, "/family/api/reset", `{}`, otherCookie) }()
 	select {
 	case rec := <-resetDone:
 		t.Fatalf("reset completed while a chat could still recreate history: %d", rec.Code)
@@ -264,7 +354,7 @@ func TestFamilyResetWaitsForInflightChat(t *testing.T) {
 	}
 	oldConversation := strings.SplitN(store.saved[0], "|", 3)[1]
 	newConversation := strings.SplitN(store.saved[1], "|", 3)[1]
-	if store.deleted[0] != "alice|"+oldConversation || oldConversation == newConversation {
+	if store.deleted[0] != "alice" || oldConversation == newConversation {
 		t.Fatalf("deleted conversation was reused: saved=%v deleted=%v", store.saved, store.deleted)
 	}
 }
@@ -420,6 +510,237 @@ func TestFamilyPasswordsMustBeDistinct(t *testing.T) {
 	}
 }
 
+func TestFamilyPasswordHashesAreSaltedAndLengthBounded(t *testing.T) {
+	password := strings.Repeat("a", MinPasswordLength)
+	first, err := newFamilyAuth([]FamilyIdentity{{ID: "alice", Password: password}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := newFamilyAuth([]FamilyIdentity{{ID: "alice", Password: password}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(first.passwords["alice"]) == string(second.passwords["alice"]) {
+		t.Fatal("password hashes use the same salt")
+	}
+	if bcrypt.CompareHashAndPassword(first.passwords["alice"], []byte(password)) != nil {
+		t.Fatal("stored hash did not verify")
+	}
+	if _, err := newFamilyAuth([]FamilyIdentity{{ID: "alice", Password: strings.Repeat("a", 73)}}); err == nil {
+		t.Fatal("accepted a password exceeding bcrypt's limit")
+	}
+	if status, _ := first.login("unknown", "marmalade-invalid-family-user"); status != http.StatusUnauthorized {
+		t.Fatalf("unknown user authenticated: %d", status)
+	}
+	longest := strings.Repeat("x", 72)
+	atLimit, err := newFamilyAuth([]FamilyIdentity{{ID: "alice", Password: longest}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := atLimit.login("alice", longest+"x"); status != http.StatusUnauthorized {
+		t.Fatalf("overlong password authenticated: %d", status)
+	}
+}
+
+func TestStoredFamilySessionsRespectAccountChanges(t *testing.T) {
+	state, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = state.Close() }()
+	ctx := context.Background()
+	alicePassword := strings.Repeat("a", MinPasswordLength)
+	bobPassword := strings.Repeat("b", MinPasswordLength)
+	for _, identity := range []FamilyIdentity{{ID: "Alice", Password: alicePassword}, {ID: "Bob", Password: bobPassword}} {
+		hash, err := bcrypt.GenerateFromPassword([]byte(identity.Password), bcrypt.DefaultCost)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := state.CreateHouseholdAccount(ctx, identity.ID, string(hash)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	catalog, err := tools.NewFamilyCatalog(map[string][]string{
+		"Alice": {"Alice Title"}, "Bob": {"Bob Private Title"},
+	}, func(s string) string { return s })
+	if err != nil {
+		t.Fatal(err)
+	}
+	familyAgent, err := agent.New(&familyCatalogModel{toolName: "check_family_title"}, catalog,
+		agent.Limits{MaxToolRounds: 2, MaxCallsPerRound: 1, MaxOutputTokens: 200})
+	if err != nil {
+		t.Fatal(err)
+	}
+	web, err := NewFamilyWebWithAccounts(&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8787}, state, familyAgent, state, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewWebWithFamily(&familyFakeSession{}, &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8787},
+		"admin-password-is-distinct", nil, nil, web); err == nil {
+		t.Fatal("stored-account prototype attached to admin handler")
+	}
+	alice := familySignIn(t, web, "alice", alicePassword)
+	bob := familySignIn(t, web, "bob", bobPassword)
+	aliceActor, err := web.auth.seriesActor(alice.Value)
+	if err != nil || aliceActor.sessionRef == "" {
+		t.Fatalf("could not bind series proposal to Alice's session: %v", err)
+	}
+	if err := aliceActor.withValid(func(check func() (time.Time, bool)) error {
+		if _, ok := check(); !ok {
+			t.Fatal("current session failed proposal authorization")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	alicePrincipal, aliceLabel, err := web.auth.seriesRequester(ctx, alice.Value)
+	if err != nil || alicePrincipal.Name != "Alice" || alicePrincipal.CredentialVersion != 1 || aliceLabel != "added-by-alice" {
+		t.Fatalf("requester was not derived from Alice's session: %+v %q %v", alicePrincipal, aliceLabel, err)
+	}
+	bobPrincipal, bobLabel, err := web.auth.seriesRequester(ctx, bob.Value)
+	if err != nil || bobPrincipal.Name != "Bob" || bobLabel != "added-by-bob" {
+		t.Fatalf("requester was not derived from Bob's session: %+v %q %v", bobPrincipal, bobLabel, err)
+	}
+	if rec := familyPost(web, "/family/api/chat", `{"message":"hello"}`, alice); rec.Code != http.StatusOK {
+		t.Fatalf("case-insensitive account chat failed: %d", rec.Code)
+	}
+	newHash, err := bcrypt.GenerateFromPassword([]byte("new-alice-password"), bcrypt.DefaultCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.ResetHouseholdPassword(ctx, "Alice", string(newHash)); err != nil {
+		t.Fatal(err)
+	}
+	if err := aliceActor.withValid(func(func() (time.Time, bool)) error {
+		t.Fatal("revoked session reached proposal authorization")
+		return nil
+	}); !errors.Is(err, errSessionInvalid) {
+		t.Fatalf("revoked session retained proposal authority: %v", err)
+	}
+	if rec := familyPost(web, "/family/api/chat", `{"message":"stolen cookie"}`, alice); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("reset did not revoke cookie: %d", rec.Code)
+	}
+	if _, _, err := web.auth.seriesRequester(ctx, alice.Value); !errors.Is(err, errSessionInvalid) {
+		t.Fatalf("revoked session still supplied a requester: %v", err)
+	}
+	if rec := familyPost(web, "/family/api/chat", `{"message":"still signed in"}`, bob); rec.Code != http.StatusOK {
+		t.Fatalf("reset affected another account: %d", rec.Code)
+	}
+	alice = familySignIn(t, web, "Alice", "new-alice-password")
+	if err := state.RevokeHouseholdSessions(ctx, "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if rec := familyPost(web, "/family/api/chat", `{"message":"revoked cookie"}`, alice); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked account retained cookie: %d", rec.Code)
+	}
+	if err := state.SetHouseholdAccountDisabled(ctx, "Bob", true); err != nil {
+		t.Fatal(err)
+	}
+	if rec := familyPost(web, "/family/api/chat", `{"message":"disabled"}`, bob); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("disabled account retained cookie: %d", rec.Code)
+	}
+	if err := state.SetHouseholdAccountDisabled(ctx, "Bob", false); err != nil {
+		t.Fatal(err)
+	}
+	if rec := familyPost(web, "/family/api/chat", `{"message":"old cookie"}`, bob); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("reenabling restored old cookie: %d", rec.Code)
+	}
+}
+
+func TestStoredFamilyDailyMessageLimitAcrossSessions(t *testing.T) {
+	state, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = state.Close() }()
+	password := "household-test-password"
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"Alice", "Bob"} {
+		if err := state.CreateHouseholdAccount(context.Background(), name, string(hash)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	auth, err := newStoredFamilyAuth(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(24 * time.Hour).Add(time.Hour)
+	auth.now = func() time.Time { return now }
+	web := newFamilyTestWeb(t, &familyFakeStore{})
+	web.auth = auth
+	web.messages = state
+	alice := familySignIn(t, web, "Alice", password)
+	aliceOther := familySignIn(t, web, "Alice", password)
+	bob := familySignIn(t, web, "Bob", password)
+	for range familyDailyMessageLimit {
+		allowed, err := state.ConsumeHouseholdMessage(context.Background(), store.HouseholdActionPrincipal{Name: "Alice", CredentialVersion: 1}, now, familyDailyMessageLimit)
+		if err != nil || !allowed {
+			t.Fatalf("could not seed daily limit: %v", err)
+		}
+	}
+	for _, cookie := range []*http.Cookie{alice, aliceOther} {
+		rec := familyPost(web, "/family/api/chat", `{"message":"hello"}`, cookie)
+		if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "daily message limit") {
+			t.Fatalf("daily limit bypassed: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	if rec := familyPost(web, "/family/api/chat", `{"message":"hello"}`, bob); rec.Code != http.StatusOK {
+		t.Fatalf("another user's limit affected Bob: %d %s", rec.Code, rec.Body.String())
+	}
+	now = now.Add(24 * time.Hour)
+	alice = familySignIn(t, web, "Alice", password)
+	if rec := familyPost(web, "/family/api/chat", `{"message":"hello"}`, alice); rec.Code != http.StatusOK {
+		t.Fatalf("daily limit did not reset: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestStoredFamilyRevocationStopsInflightChat(t *testing.T) {
+	state, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = state.Close() }()
+	password := strings.Repeat("a", MinPasswordLength)
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.CreateHouseholdAccount(context.Background(), "Alice", string(hash)); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := newStoredFamilyAuth(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := &familyFakeStore{}
+	web := newFamilyTestWeb(t, history)
+	web.auth = auth
+	session := &familyBlockingSession{started: make(chan struct{}), release: make(chan struct{})}
+	web.factory = func(string) Session { return session }
+	cookie := familySignIn(t, web, "Alice", password)
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(session.release) }) }
+	t.Cleanup(unblock)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- familyPost(web, "/family/api/chat", `{"message":"private"}`, cookie) }()
+	<-session.started
+	if err := state.RevokeHouseholdSessions(context.Background(), "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	unblock()
+	if rec := <-done; rec.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked in-flight chat returned %d", rec.Code)
+	}
+	history.mu.Lock()
+	defer history.mu.Unlock()
+	if len(history.saved) != 0 {
+		t.Fatal("revoked chat was saved")
+	}
+}
+
 func TestFamilyActiveSessionsAreBoundedAndPruned(t *testing.T) {
 	password := strings.Repeat("a", MinPasswordLength)
 	auth, err := newFamilyAuth([]FamilyIdentity{{ID: "alice", Password: password}})
@@ -439,6 +760,80 @@ func TestFamilyActiveSessionsAreBoundedAndPruned(t *testing.T) {
 	now = now.Add(sessionLifetime)
 	if status, _ := auth.login("alice", password); status != http.StatusOK || len(auth.sessions) != 1 {
 		t.Fatalf("expired sessions not pruned: status=%d count=%d", status, len(auth.sessions))
+	}
+}
+
+func TestFamilyLoginFailuresAreAccountScoped(t *testing.T) {
+	alicePassword := strings.Repeat("a", MinPasswordLength)
+	bobPassword := strings.Repeat("b", MinPasswordLength)
+	auth, err := newFamilyAuth([]FamilyIdentity{{ID: "alice", Password: alicePassword}, {ID: "bob", Password: bobPassword}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	auth.now = func() time.Time { return now }
+	for range maxFailures {
+		if status, _ := auth.login("alice", "wrong-password"); status != http.StatusUnauthorized {
+			t.Fatalf("unexpected failed login status: %d", status)
+		}
+	}
+	if status, _ := auth.login("alice", alicePassword); status != http.StatusTooManyRequests {
+		t.Fatalf("account lockout not enforced: %d", status)
+	}
+	if status, _ := auth.login("bob", bobPassword); status != http.StatusOK {
+		t.Fatalf("alice failures locked bob out: %d", status)
+	}
+	for i := 0; i < maxFailures; i++ {
+		auth.login(fmt.Sprintf("unknown-%d", i), "wrong-password")
+	}
+	if len(auth.loginFailures) > 2 {
+		t.Fatal("unknown users caused unbounded login state")
+	}
+	now = now.Add(lockoutDuration)
+	if status, _ := auth.login("alice", alicePassword); status != http.StatusOK {
+		t.Fatalf("account did not unlock: %d", status)
+	}
+}
+
+func TestFamilyLoginLimitsClientIPsIndependently(t *testing.T) {
+	password := strings.Repeat("a", MinPasswordLength)
+	auth, err := newFamilyAuth([]FamilyIdentity{{ID: "alice", Password: password}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	auth.now = func() time.Time { return now }
+	for range familyIPLoginLimit {
+		auth.loginFrom("unknown", "wrong-password", "192.0.2.1")
+	}
+	if status, _ := auth.loginFrom("alice", password, "192.0.2.1"); status != http.StatusTooManyRequests {
+		t.Fatalf("client IP was not limited: %d", status)
+	}
+	if status, _ := auth.loginFrom("alice", password, "192.0.2.2"); status != http.StatusOK {
+		t.Fatalf("another client IP was limited: %d", status)
+	}
+	now = now.Add(familyIPLoginWindow)
+	if status, _ := auth.loginFrom("alice", password, "192.0.2.1"); status != http.StatusOK {
+		t.Fatalf("client IP did not reset: %d", status)
+	}
+}
+
+func TestFamilyGlobalPendingLimit(t *testing.T) {
+	auth, err := newFamilyAuth(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < familyGlobalPendingLimit; i++ {
+		if !auth.startChat(fmt.Sprintf("user-%d", i)) {
+			t.Fatal("global pending limit rejected a turn too early")
+		}
+	}
+	if auth.startChat("another") {
+		t.Fatal("global pending limit was bypassed")
+	}
+	auth.finishChat("user-0")
+	if !auth.startChat("another") {
+		t.Fatal("completed turn did not free a global slot")
 	}
 }
 

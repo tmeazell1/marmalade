@@ -16,6 +16,26 @@ import (
 	"github.com/tmeazell1/marmalade/internal/store"
 )
 
+func disableLiveActions(ctx context.Context, o options, out, errOut io.Writer) int {
+	path, err := dataPath(o.statePath, "state.sqlite")
+	if err != nil {
+		report(errOut, "History error:", err)
+		return 1
+	}
+	state, err := store.Open(path)
+	if err != nil {
+		report(errOut, "History error:", err)
+		return 1
+	}
+	defer func() { _ = state.Close() }()
+	if err := state.SetLiveActionsEnabled(ctx, false, time.Now()); err != nil {
+		report(errOut, "Could not disable live actions:", err)
+		return 1
+	}
+	report(out, "Live additions and other live actions are disabled. An already claimed action may still finish.")
+	return 0
+}
+
 // runAdditions shows series additions with no known outcome and, with
 // --confirm, records what Sonarr currently lists so additions can continue.
 func runAdditions(ctx context.Context, cfg config.Config, httpClient *httpclient.Client, o options, out, errOut io.Writer) int {

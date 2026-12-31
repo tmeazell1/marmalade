@@ -39,6 +39,15 @@ type seriesCandidate struct {
 	InSonarr string `json:"in_sonarr"`
 }
 
+type seriesCandidatesResult struct {
+	Page           int               `json:"page"`
+	Total          int               `json:"total"`
+	HasMore        bool              `json:"has_more"`
+	DuplicateCheck string            `json:"duplicate_check"`
+	Items          []seriesCandidate `json:"items"`
+	Notice         string            `json:"notice"`
+}
+
 func (r *Registry) lookupSeriesCandidates(ctx context.Context, raw json.RawMessage) (any, error) {
 	args, err := decode[struct {
 		Title string `json:"title"`
@@ -93,14 +102,7 @@ func (r *Registry) lookupSeriesCandidates(ctx context.Context, raw json.RawMessa
 	if args.Page != 1 || hasMore || check != "complete" {
 		status = obs.Partial
 	}
-	return observedStatus("sonarr", struct {
-		Page           int               `json:"page"`
-		Total          int               `json:"total"`
-		HasMore        bool              `json:"has_more"`
-		DuplicateCheck string            `json:"duplicate_check"`
-		Items          []seriesCandidate `json:"items"`
-		Notice         string            `json:"notice"`
-	}{args.Page, len(found), hasMore, check, items,
+	return observedStatus("sonarr", seriesCandidatesResult{args.Page, len(found), hasMore, check, items,
 		"Catalog candidates only; no series was added. A missing TVDB match does not prove there is no duplicate."}, status), nil
 }
 

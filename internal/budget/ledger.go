@@ -4,12 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sync"
 	"time"
 
+	"github.com/tmeazell1/marmalade/internal/agent"
 	"github.com/tmeazell1/marmalade/internal/agent/openai"
 	"github.com/tmeazell1/marmalade/internal/dbmigrate"
 	"github.com/tmeazell1/marmalade/internal/obs"
@@ -45,7 +48,13 @@ type Ledger struct {
 	db       *sql.DB
 	maxNanos int64
 	now      func() time.Time
-	Metrics  interface {
+	// WarningLogger is configured before the ledger is used concurrently.
+	WarningLogger *slog.Logger
+	warningMu     sync.Mutex
+	warningMonth  string
+	warnedCharged bool
+	warnedTotal   bool
+	Metrics       interface {
 		ObserveCharge(outcome string, usd float64)
 	}
 }
@@ -142,12 +151,13 @@ func (l *Ledger) Reserve(ctx context.Context, model string, requestBytes, maxOut
 		return nil, fmt.Errorf("could not verify budget reservation: %w", err)
 	}
 	if count != 1 {
-		return nil, fmt.Errorf("monthly budget has insufficient unreserved funds")
+		return nil, agent.ErrBudgetLimit
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
 		return nil, fmt.Errorf("could not identify budget reservation: %w", err)
 	}
+	l.checkWarningAfterChange(ctx)
 	return &reservation{ledger: l, id: id, amount: amount, outputLimit: maxOutputTokens}, nil
 }
 
@@ -190,6 +200,7 @@ func (r *reservation) Settle(ctx context.Context, usage openai.Usage) error {
 	if r.ledger.Metrics != nil {
 		r.ledger.Metrics.ObserveCharge(outcome, float64(amount)/1e9)
 	}
+	r.ledger.checkWarningAfterChange(ctx)
 	if exceeded {
 		return fmt.Errorf("reported usage exceeded reserved limits")
 	}
@@ -202,6 +213,38 @@ type Status struct {
 	ReservedUSD float64
 	LimitUSD    float64
 	Unsettled   int
+}
+
+// CheckWarning logs an owner-facing warning at 80% of the monthly limit.
+// The total includes unsettled reservations, which can later decrease.
+func (l *Ledger) CheckWarning(ctx context.Context) error {
+	if l.WarningLogger == nil {
+		return nil
+	}
+	l.warningMu.Lock()
+	defer l.warningMu.Unlock()
+	status, err := l.Status(ctx)
+	if err != nil {
+		return err
+	}
+	if status.Month != l.warningMonth {
+		l.warningMonth, l.warnedCharged, l.warnedTotal = status.Month, false, false
+	}
+	if !l.warnedCharged && status.ChargedUSD >= status.LimitUSD*0.8 {
+		l.WarningLogger.Warn("monthly model spending is at least 80% of the budget")
+		l.warnedCharged = true
+	}
+	if !l.warnedTotal && status.ChargedUSD+status.ReservedUSD >= status.LimitUSD*0.8 {
+		l.WarningLogger.Warn("model spending and unsettled reservations are at least 80% of the monthly budget")
+		l.warnedTotal = true
+	}
+	return nil
+}
+
+func (l *Ledger) checkWarningAfterChange(ctx context.Context) {
+	if err := l.CheckWarning(ctx); err != nil && l.WarningLogger != nil {
+		l.WarningLogger.Error("could not check monthly budget warning")
+	}
 }
 
 type Pending struct {

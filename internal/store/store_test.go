@@ -407,13 +407,16 @@ func TestFamilyHistoryIsolatedAndDeletable(t *testing.T) {
 	if err := s.SaveFamilyExchange(ctx, "alice", "alice-chat", "q1", "a1", "[]", now); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.SaveFamilyExchange(ctx, "alice", "alice-older-chat", "old", "old", "[]", now); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.SaveFamilyExchange(ctx, "bob", "bob-chat", "q2", "a2", "[]", now); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.SaveFamilyExchange(ctx, "alice", "bob-chat", "forged", "forged", "[]", now); err == nil {
 		t.Fatal("cross-user conversation was accepted")
 	}
-	if err := s.DeleteFamilyConversation(ctx, "alice", "alice-chat"); err != nil {
+	if err := s.DeleteFamilyHistory(ctx, "alice"); err != nil {
 		t.Fatal(err)
 	}
 	var aliceCount, bobCount int
@@ -425,6 +428,20 @@ func TestFamilyHistoryIsolatedAndDeletable(t *testing.T) {
 	}
 	if aliceCount != 0 || bobCount != 1 {
 		t.Fatalf("family deletion leaked or failed: alice=%d bob=%d", aliceCount, bobCount)
+	}
+}
+
+func TestFamilyHistoryReturnsLatestExchangesInOrder(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	for i := range 101 {
+		if err := s.SaveFamilyExchange(ctx, "alice", "conversation",
+			fmt.Sprintf("question-%03d", i), "answer", "[]", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	history, err := s.FamilyHistory(ctx, "alice")
+	if err != nil || len(history) != 100 || history[0].Question != "question-001" || history[99].Question != "question-100" {
+		t.Fatalf("unexpected bounded history: length=%d error=%v", len(history), err)
 	}
 }
 
@@ -698,7 +715,7 @@ func TestLiveSeriesRolloutBindsTargetAndEndpoint(t *testing.T) {
 
 func (s *Store) claimSeriesAdd(ctx context.Context, id, attemptID, actor string,
 	evidence approval.Evidence, authorize func() (time.Time, bool)) error {
-	return s.claimSeriesAddMode(ctx, id, attemptID, actor, "", evidence, authorize, false, 0, "")
+	return s.claimSeriesAddMode(ctx, id, attemptID, actor, "", evidence, authorize, false, 0, "", nil)
 }
 
 func TestSeriesAddClaimRejectsTestConfirmationAndMissingGates(t *testing.T) {

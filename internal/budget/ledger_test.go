@@ -1,8 +1,11 @@
 package budget
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,8 +13,38 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tmeazell1/marmalade/internal/agent"
 	"github.com/tmeazell1/marmalade/internal/agent/openai"
 )
+
+func TestBudgetWarningsSeparateReservationsAndSettledSpending(t *testing.T) {
+	ledger, err := Open(filepath.Join(t.TempDir(), "budget.sqlite"), 0.5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ledger.Close() }()
+	var log bytes.Buffer
+	ledger.WarningLogger = slog.New(slog.NewTextHandler(&log, nil))
+	reservation, err := ledger.Reserve(context.Background(), modelName, 100, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(log.String(), "unsettled reservations") || strings.Contains(log.String(), "monthly model spending is") {
+		t.Fatalf("reservation warning was missing or misleading: %s", log.String())
+	}
+	if err := reservation.Settle(context.Background(), openai.Usage{InputTokens: 900000}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(log.String(), "monthly model spending is") {
+		t.Fatalf("settled spending warning missing: %s", log.String())
+	}
+	if err := ledger.CheckWarning(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(log.String(), "unsettled reservations") != 1 || strings.Count(log.String(), "monthly model spending is") != 1 {
+		t.Fatalf("warnings repeated in the same process and month: %s", log.String())
+	}
+}
 
 func TestReservationsPersistAndSettle(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "budget.sqlite")
@@ -85,7 +118,7 @@ func TestStoppedLedgerBackupRetainsUnsettledReservation(t *testing.T) {
 	if err != nil || status.Unsettled != 1 {
 		t.Fatalf("restored reservation: %+v, %v", status, err)
 	}
-	if _, err := restored.Reserve(context.Background(), modelName, 100, 100); err == nil {
+	if _, err := restored.Reserve(context.Background(), modelName, 100, 100); !errors.Is(err, agent.ErrBudgetLimit) {
 		t.Fatal("restored reservation did not block overspending")
 	}
 }

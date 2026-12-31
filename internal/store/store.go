@@ -16,6 +16,7 @@ import (
 	"github.com/tmeazell1/marmalade/internal/approval"
 	"github.com/tmeazell1/marmalade/internal/dbmigrate"
 	"github.com/tmeazell1/marmalade/internal/finding"
+	"github.com/tmeazell1/marmalade/internal/household"
 	"github.com/tmeazell1/marmalade/internal/obs"
 	_ "modernc.org/sqlite"
 )
@@ -63,6 +64,16 @@ type ApprovalAuditEvent struct {
 	Outcome         string
 	OccurredAt      time.Time
 	Requester       string
+}
+
+type FamilyExchange struct {
+	Question string `json:"question"`
+	Answer   string `json:"answer"`
+}
+
+type HouseholdActionPrincipal struct {
+	Name              string
+	CredentialVersion int64
 }
 
 // migrations are append-only. Version 1 is the Phase 1 schema (idempotent so it
@@ -206,6 +217,23 @@ var migrations = []dbmigrate.Step{
 	{
 		// Set only on a series-add dispatch claim; self-declared, not authenticated.
 		`ALTER TABLE approval_audit ADD COLUMN requester TEXT NOT NULL DEFAULT ''`,
+	},
+	{
+		`CREATE TABLE household_accounts (
+			name TEXT NOT NULL PRIMARY KEY COLLATE NOCASE,
+			password_hash TEXT NOT NULL,
+			disabled INTEGER NOT NULL DEFAULT 0 CHECK(disabled IN (0, 1)),
+			credential_version INTEGER NOT NULL DEFAULT 1 CHECK(credential_version > 0)
+		)`,
+	},
+	{
+		`CREATE TABLE household_daily_messages (
+			name TEXT NOT NULL COLLATE NOCASE,
+			day TEXT NOT NULL,
+			message_count INTEGER NOT NULL CHECK(message_count > 0),
+			PRIMARY KEY(name, day),
+			FOREIGN KEY(name) REFERENCES household_accounts(name)
+		)`,
 	},
 }
 
@@ -481,6 +509,23 @@ func (s *Store) SetLiveActionsEnabled(ctx context.Context, enabled bool, now tim
 		}
 	}
 	return tx.Commit()
+}
+
+// DefaultSeriesAddsEnabled reports whether the configured endpoint may claim additions.
+func (s *Store) DefaultSeriesAddsEnabled(ctx context.Context, endpointRef string) (bool, error) {
+	if !validSeriesEndpointReference(endpointRef) {
+		return false, fmt.Errorf("invalid series endpoint reference")
+	}
+	var enabled bool
+	var bound string
+	err := s.db.QueryRowContext(ctx, `SELECT endpoint_ref, enabled FROM sonarr_series_add_defaults WHERE id = 1`).Scan(&bound, &enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("could not check series-add authorization: %w", err)
+	}
+	return enabled && bound == endpointRef, nil
 }
 
 // EnableLiveTarget binds this rollout to one item and at most one claim.
@@ -871,7 +916,7 @@ func (s *Store) ClaimSeriesAdd(ctx context.Context, id, attemptID, actorSessionR
 	if !validSeriesEndpointReference(endpointRef) {
 		return fmt.Errorf("invalid series-add endpoint reference")
 	}
-	return s.claimSeriesAddMode(ctx, id, attemptID, actorSessionRef, endpointRef, evidence, authorize, false, 0, requester)
+	return s.claimSeriesAddMode(ctx, id, attemptID, actorSessionRef, endpointRef, evidence, authorize, false, 0, requester, nil)
 }
 
 // SeriesAddAuditWatermark identifies events recorded before a fresh Sonarr check.
@@ -889,11 +934,22 @@ func (s *Store) ClaimDefaultSeriesAdd(ctx context.Context, id, attemptID, actorS
 	if !validSeriesEndpointReference(endpointRef) || auditBeforeCheck < 0 {
 		return fmt.Errorf("invalid series-add endpoint reference")
 	}
-	return s.claimSeriesAddMode(ctx, id, attemptID, actorSessionRef, endpointRef, evidence, authorize, true, auditBeforeCheck, requester)
+	return s.claimSeriesAddMode(ctx, id, attemptID, actorSessionRef, endpointRef, evidence, authorize, true, auditBeforeCheck, requester, nil)
+}
+
+// ClaimDefaultHouseholdSeriesAdd also checks the account inside the dispatch
+// transaction, so a committed disable or password reset invalidates the claim.
+func (s *Store) ClaimDefaultHouseholdSeriesAdd(ctx context.Context, id, attemptID, actorSessionRef, endpointRef string,
+	evidence approval.Evidence, authorize func() (time.Time, bool), auditBeforeCheck int64, requester string, principal HouseholdActionPrincipal) error {
+	if !validSeriesEndpointReference(endpointRef) || auditBeforeCheck < 0 ||
+		!validAccountName(principal.Name) || principal.CredentialVersion <= 0 || requester == "" {
+		return fmt.Errorf("invalid household series-add claim")
+	}
+	return s.claimSeriesAddMode(ctx, id, attemptID, actorSessionRef, endpointRef, evidence, authorize, true, auditBeforeCheck, requester, &principal)
 }
 
 func (s *Store) claimSeriesAddMode(ctx context.Context, id, attemptID, actorSessionRef, endpointRef string,
-	evidence approval.Evidence, authorize func() (time.Time, bool), general bool, auditBeforeCheck int64, requester string) error {
+	evidence approval.Evidence, authorize func() (time.Time, bool), general bool, auditBeforeCheck int64, requester string, principal *HouseholdActionPrincipal) error {
 	if !boundedApprovalRef(attemptID) || !boundedApprovalRef(actorSessionRef) || authorize == nil ||
 		(requester != "" && !boundedApprovalRef(requester)) {
 		return fmt.Errorf("invalid series-add claim")
@@ -903,6 +959,45 @@ func (s *Store) claimSeriesAddMode(ctx context.Context, id, attemptID, actorSess
 		return fmt.Errorf("could not begin series-add claim: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	if principal != nil {
+		var disabled bool
+		var version int64
+		var canonical string
+		err := tx.QueryRowContext(ctx, `SELECT name, disabled, credential_version FROM household_accounts WHERE name = ?`, principal.Name).Scan(&canonical, &disabled, &version)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && (canonical != principal.Name || disabled || version != principal.CredentialVersion)) {
+			return ErrApprovalSessionExpired
+		}
+		if err != nil {
+			return fmt.Errorf("could not verify household account: %w", err)
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT name FROM household_accounts`)
+		if err != nil {
+			return fmt.Errorf("could not verify household requester: %w", err)
+		}
+		var names []string
+		for rows.Next() {
+			var other string
+			if err := rows.Scan(&other); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("could not verify household requester: %w", err)
+			}
+			names = append(names, other)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("could not verify household requester: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("could not finish household requester check: %w", err)
+		}
+		label, err := household.UniqueRequesterLabel(canonical, names)
+		if err != nil {
+			return fmt.Errorf("could not verify household requester: %w", err)
+		}
+		if label != requester {
+			return fmt.Errorf("requester does not match the household account")
+		}
+	}
 	now, valid := authorize()
 	if !valid {
 		return ErrApprovalSessionExpired
@@ -1365,6 +1460,32 @@ func (s *Store) SaveFamilyExchange(ctx context.Context, userID, conversation, qu
 	return nil
 }
 
+// FamilyHistory returns the most recent exchanges belonging to one user.
+func (s *Store) FamilyHistory(ctx context.Context, userID string) ([]FamilyExchange, error) {
+	if !validFamilyIdentity(userID) {
+		return nil, fmt.Errorf("invalid family identity")
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT question, answer FROM (
+		SELECT id, question, answer FROM family_exchanges WHERE user_id=? ORDER BY id DESC LIMIT 100
+	) ORDER BY id`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("could not read family chat history: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	exchanges := []FamilyExchange{}
+	for rows.Next() {
+		var exchange FamilyExchange
+		if err := rows.Scan(&exchange.Question, &exchange.Answer); err != nil {
+			return nil, fmt.Errorf("could not read family chat history: %w", err)
+		}
+		exchanges = append(exchanges, exchange)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("could not read family chat history: %w", err)
+	}
+	return exchanges, nil
+}
+
 // DeleteFamilyConversation deletes one user's conversation and all of its exchanges.
 func (s *Store) DeleteFamilyConversation(ctx context.Context, userID, conversation string) error {
 	if !validFamilyIdentity(userID) || !validFamilyIdentity(conversation) {
@@ -1384,6 +1505,28 @@ func (s *Store) DeleteFamilyConversation(ctx context.Context, userID, conversati
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("could not commit family chat deletion: %w", err)
+	}
+	return nil
+}
+
+// DeleteFamilyHistory deletes all conversations and exchanges owned by a user.
+func (s *Store) DeleteFamilyHistory(ctx context.Context, userID string) error {
+	if !validFamilyIdentity(userID) {
+		return fmt.Errorf("invalid family identity")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("could not begin family history deletion: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM family_exchanges WHERE user_id=?`, userID); err != nil {
+		return fmt.Errorf("could not delete family chat history: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM family_conversations WHERE user_id=?`, userID); err != nil {
+		return fmt.Errorf("could not delete family conversations: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("could not commit family history deletion: %w", err)
 	}
 	return nil
 }

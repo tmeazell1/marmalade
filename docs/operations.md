@@ -5,6 +5,35 @@ Commands assume PowerShell in the repository root with your environment loaded
 
 ## Everyday commands
 
+Household account management is under development. The `users` commands create
+accounts in the state database. Reset, disable and revoke invalidate sessions
+in the experimental household server; they do not control the admin server.
+Do not expose either server remotely.
+
+For development, `marmalade users --add "Name"` creates an account and prints a
+generated password once. `--reset "Name"` generates a new password;
+`--disable "Name"`, `--enable "Name"`, `--revoke "Name"` and `--list`
+manage account status and the credential version used by future sessions.
+Run only one operation at a time. Resetting a disabled account leaves it
+disabled. The generated password does not expire or require changing on first
+use; protect the terminal output and state database. Names may contain letters,
+numbers, spaces, apostrophes and hyphens, up to 40 characters and 128 UTF-8
+bytes; they need at least one ASCII letter or digit and must produce distinct
+requester labels. These commands
+upgrade the state schema; back up first and restore the backup to roll back to
+an older binary.
+
+For local testing only, this starts the separate, read-only household interface
+at the displayed `/family` address:
+
+```powershell
+go run .\cmd\marmalade serve --household-loopback --disable-live-series-add
+```
+
+Omitting the disable flag enables the
+existing default series-add flow after confirmation, subject to its gates.
+This prototype is not approved for family deployment or public access.
+
 | Command | Use |
 | --- | --- |
 | `go run .\cmd\marmalade check` | Are all six services reachable and authenticated? |
@@ -13,6 +42,12 @@ Commands assume PowerShell in the repository root with your environment loaded
 | `go run .\cmd\marmalade chat` / `serve` | Read-only chat tools in the terminal / loopback web UI; separately gated live actions are optional |
 | `go run .\cmd\marmalade budget` | Model spending, pending reservations, and usage by model |
 | `go run .\cmd\marmalade eval` | Scripted evaluation (no network, no cost) |
+
+While chat is running, its owner-facing logs warn once per process and UTC month
+when settled model spending reaches 80% of the monthly budget, and separately
+when spending plus unsettled reservations reaches 80%. Reservations can later
+decrease, so the latter is an early warning rather than final spending. These
+are log warnings, not phone notifications.
 
 ## Reading results
 

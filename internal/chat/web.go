@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+
 	"github.com/tmeazell1/marmalade/internal/addgate"
 	"github.com/tmeazell1/marmalade/internal/approval"
 	"github.com/tmeazell1/marmalade/internal/clients/jellyfin"
@@ -42,6 +44,18 @@ type Web struct {
 	minFreePercent    float64
 	household         addgate.Household
 	quota             addgate.QuotaReader
+}
+
+// NewHouseholdSeriesEngine creates the shared series engine without an admin web login.
+func NewHouseholdSeriesEngine(state *store.Store, client *sonarr.Client, redact func(string) string, allowAdd bool) (*Web, error) {
+	if state == nil {
+		return nil, fmt.Errorf("household series state is required")
+	}
+	engine := &Web{approvals: state}
+	if allowAdd {
+		return NewWebWithDefaultSeriesAdds(engine, client, redact)
+	}
+	return NewWebWithSeriesAddPreview(engine, client, redact)
 }
 
 // WithStorageQuota gates additions on the account quota instead of the disks
@@ -164,8 +178,11 @@ func NewWebWithFamily(session Session, addr net.Addr, password string, approvals
 	if family == nil || family.auth == nil || family.host != addr.String() {
 		return nil, fmt.Errorf("family web chat is required")
 	}
+	if family.auth.accounts != nil {
+		return nil, fmt.Errorf("stored family accounts cannot be attached to the admin web chat")
+	}
 	for _, familyPassword := range family.auth.passwords {
-		if familyPassword == web.auth.password {
+		if len(password) <= 72 && bcrypt.CompareHashAndPassword(familyPassword, []byte(password)) == nil {
 			return nil, fmt.Errorf("family and admin passwords must be distinct")
 		}
 	}
