@@ -154,16 +154,19 @@ episodes; Sonarr reports which episodes have files, while Jellyfin reports
 non-missing library episodes. These are service-reported states, not filesystem
 or playback checks.
 
-For a series someone wants to add, chat can ask Sonarr's external catalog for
-candidates and check their TVDB IDs against Sonarr's current list. Sonarr may
-send the search title to an external metadata provider. A missing match does
-not prove that no duplicate exists; a failed or incomplete check is reported
-as unknown. In the loopback web UI, **Choose preview settings** lets you enter
-the selected TVDB ID and choose a quality profile, destination ID, monitoring,
-and whether a future add should search for missing episodes. It shows a
-read-only planning preview in the conversation. Destination paths are hidden;
-verify the ID in Sonarr. This preview is not an approval and cannot add a
-series or establish that media is available.
+Ask the loopback chat to add a series, then confirm the title and year in the
+conversation. The model searches Sonarr's catalog and can request a confirmation;
+only your confirmation sends an add. Search may contact an external metadata
+provider, and missing matches do not prove that no duplicate exists. The add
+uses the `Any` profile, accessible destination 1, regular-season monitoring
+(excluding specials), new-season monitoring, season folders, and missing-episode
+search. **Search may start downloads.** The required profile and destination
+must exist. Sonarr acceptance does not confirm download or import.
+
+Live series additions are enabled by default for an eligible Sonarr endpoint.
+Terminal and family chat remain read-only. See the
+[operations runbook](docs/operations.md) for side effects, limitations, and
+recovery guidance.
 
 Set a positive `OPENAI_MONTHLY_BUDGET_USD` and the existing OpenAI key in
 your process environment. `OPENAI_MODEL` is optional and defaults to
@@ -182,9 +185,8 @@ Web chat listens only at `http://127.0.0.1:8787`; use Ctrl+C to stop it.
 last 12 hours, end when the server restarts, and five wrong passwords lock
 sign-in for a minute. The connection is plain HTTP on loopback: do not expose
 or forward it to other machines; remote or household access needs reviewed
-authentication, secure transport, and deployment controls first. Chat displays each executed tool's name, source,
-status, and duration, including failures; arguments and raw results are not
-displayed. A completed tool call may still report that an individual service
+authentication, secure transport, and deployment controls first. Chat responses
+omit tool traces from the visible conversation. A completed tool call may still report that an individual service
 was unavailable.
 
 The model keeps only the current conversation in memory. Questions, answers,

@@ -39,9 +39,8 @@ type registered struct {
 	tier Tier
 }
 
-// permitted is the single policy decision for listing and executing tools.
-// Phase 2 allows only TierRead; the ceiling is fixed at construction, so
-// neither prompts nor tool results can raise it.
+// permitted enforces the fixed registry ceiling. The separate request-scoped
+// series-add exception only prepares a confirmation and cannot dispatch it.
 func (r *Registry) permitted(tool registered) bool {
 	return tool.tier.valid() && tool.tier <= r.ceiling && tool.tier != TierForbidden
 }
@@ -52,7 +51,7 @@ func TelemetryName(name string) string {
 	case "get_service_health", "get_download_queue", "get_failed_downloads",
 		"get_missing_media", "get_disk_status", "compare_library_item",
 		"get_indexer_status", "get_series_episodes", "get_jellyfin_episodes",
-		"search_titles", "lookup_series_candidates", "get_season_episodes", "check_family_title":
+		"search_titles", "lookup_series_candidates", "get_season_episodes", "check_family_title", "add_series":
 		return name
 	default:
 		return "other"

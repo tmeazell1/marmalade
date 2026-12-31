@@ -162,8 +162,8 @@ func (c *Client) DoLimit(req *http.Request, service string, limit int64) (result
 	return nil, fmt.Errorf("request failed")
 }
 
-// DoStatus performs no retry and reports the exact HTTP status for POST
-// outcomes that require conservative verification.
+// DoStatus never follows redirects or retries and reports the exact HTTP status
+// for outcomes that require conservative verification.
 func (c *Client) DoStatus(req *http.Request, service string, limit int64) (status int, result []byte, resultErr error) {
 	service = safeService(service)
 	ctx, span := tracing.Start(req.Context(), tracing.Service)
@@ -174,13 +174,21 @@ func (c *Client) DoStatus(req *http.Request, service string, limit int64) (statu
 			outcome = "failed"
 		}
 		tracing.Finish(span, outcome)
+		if err := tracing.Error(ctx); err != nil {
+			status, result, resultErr = 0, nil, err
+		}
 	}()
 	if err := tracing.Error(ctx); err != nil {
 		return 0, nil, err
 	}
+	if limit <= 0 {
+		return 0, nil, fmt.Errorf("invalid response size limit")
+	}
 	req = req.WithContext(ctx)
 	started := time.Now()
-	resp, err := c.HTTP.Do(req)
+	client := *c.HTTP
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
 		outcome := "failed"
 		if isTimeout(err) || isTimeout(req.Context().Err()) {

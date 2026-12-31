@@ -9,8 +9,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/tmeazell1/marmalade/internal/tracing"
 )
 
 func TestRetriesOnlyGETAndRedactsLogs(t *testing.T) {
@@ -148,5 +151,63 @@ func TestResponseSizeAndStatusErrors(t *testing.T) {
 	var status *StatusError
 	if !errors.As(err, &status) || status.Code != http.StatusForbidden || strings.Contains(err.Error(), "fake-secret") {
 		t.Fatalf("invalid or unredacted status error: %v", err)
+	}
+}
+
+func TestDoStatusNeverFollowsRedirects(t *testing.T) {
+	var redirected atomic.Int32
+	destination := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		redirected.Add(1)
+	}))
+	defer destination.Close()
+	var calls atomic.Int32
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Redirect(w, r, destination.URL, http.StatusTemporaryRedirect)
+	}))
+	defer source.Close()
+	client := New(nil)
+	client.HTTP = &http.Client{Timeout: time.Second}
+	req, err := NewRequest(context.Background(), http.MethodPost, source.URL, strings.NewReader("private"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Api-Key", "fake-key")
+	status, _, err := client.DoStatus(req, "Sonarr", maxBody)
+	var statusErr *StatusError
+	if status != http.StatusTemporaryRedirect || !errors.As(err, &statusErr) ||
+		calls.Load() != 1 || redirected.Load() != 0 {
+		t.Fatalf("redirect was followed or not reported: status=%d calls=%d redirected=%d err=%v",
+			status, calls.Load(), redirected.Load(), err)
+	}
+}
+
+type failingTraceWriter struct{}
+
+func (failingTraceWriter) Write([]byte) (int, error) { return 0, errors.New("private output failure") }
+
+func TestDoStatusTraceFailureAfterResponseIsReported(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer server.Close()
+	recorder := tracing.New(failingTraceWriter{})
+	defer func() { _ = recorder.Close(context.Background()) }()
+	ctx := tracing.With(context.Background(), recorder)
+	client := New(nil)
+	for i := 0; i < 2; i++ {
+		req, err := NewRequest(ctx, http.MethodPost, server.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		status, _, err := client.DoStatus(req, "Sonarr", maxBody)
+		if status != 0 || err == nil || err.Error() != "trace output failed" {
+			t.Fatalf("trace failure was not reported safely: status=%d err=%v", status, err)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("failed trace did not block the next request: calls=%d", calls.Load())
 	}
 }

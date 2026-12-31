@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,9 +26,19 @@ const (
 	progressRetention = 7 * 24 * time.Hour
 )
 
+var (
+	ErrProposalNotFound       = errors.New("approval proposal not found")
+	ErrApprovalSessionExpired = errors.New("approval session is no longer valid")
+)
+
 type Store struct{ db *sql.DB }
 
-const EpisodeMetadataRefreshAction = approval.EpisodeMetadataRefreshAction
+const (
+	EpisodeMetadataRefreshAction = approval.EpisodeMetadataRefreshAction
+	SonarrSeriesAddAction        = approval.SonarrSeriesAddAction
+	SonarrSeriesAddLiveAction    = "sonarr_series_add_live_v1"
+	sonarrSeriesAttemptScope     = "sonarr:series-add:global"
+)
 
 type ApprovalProposal struct {
 	ID                string
@@ -171,6 +182,26 @@ var migrations = []dbmigrate.Step{
 			created_at INTEGER NOT NULL
 		)`,
 	},
+	{
+		`CREATE TABLE sonarr_series_add_rollout (
+			id INTEGER PRIMARY KEY CHECK(id = 1),
+			target_ref TEXT NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),
+			attempt_id TEXT,
+			created_at INTEGER NOT NULL,
+			FOREIGN KEY(attempt_id) REFERENCES approval_attempts(id)
+		)`,
+	},
+	{
+		`ALTER TABLE sonarr_series_add_rollout ADD COLUMN endpoint_ref TEXT NOT NULL DEFAULT ''`,
+	},
+	{
+		`CREATE TABLE sonarr_series_add_defaults (
+			id INTEGER PRIMARY KEY CHECK(id = 1),
+			endpoint_ref TEXT NOT NULL,
+			enabled INTEGER NOT NULL CHECK(enabled IN (0, 1))
+		)`,
+	},
 }
 
 func Open(path string) (*Store, error) {
@@ -225,11 +256,49 @@ func boundedApprovalRef(value string) bool {
 	return value != "" && len(value) <= 256 && !strings.ContainsAny(value, "\r\n")
 }
 
+func validSeriesAddTarget(target string) bool {
+	const prefix = "sonarr:tvdb:"
+	if !strings.HasPrefix(target, prefix) {
+		return false
+	}
+	id, err := strconv.ParseUint(strings.TrimPrefix(target, prefix), 10, 31)
+	return err == nil && id > 0 && target == prefix+strconv.FormatUint(id, 10)
+}
+
+func validSeriesEndpointReference(ref string) bool {
+	return len(ref) == 64 && strings.Trim(ref, "0123456789abcdef") == ""
+}
+
 // CreateProposal persists an exact proposed action and its append-only
 // creation audit event in one transaction. It does not enable dispatch.
 func (s *Store) CreateProposal(ctx context.Context, proposal ApprovalProposal) error {
+	return s.createProposal(ctx, proposal, nil, false)
+}
+
+// CreateProposalChecked rechecks the caller's session immediately before commit.
+func (s *Store) CreateProposalChecked(ctx context.Context, proposal ApprovalProposal, authorize func() (time.Time, bool)) error {
+	if authorize == nil {
+		return ErrApprovalSessionExpired
+	}
+	return s.createProposal(ctx, proposal, authorize, false)
+}
+
+// CreateLiveSeriesProposalChecked cannot upgrade a test-only proposal.
+func (s *Store) CreateLiveSeriesProposalChecked(ctx context.Context, proposal ApprovalProposal, authorize func() (time.Time, bool)) error {
+	if authorize == nil {
+		return ErrApprovalSessionExpired
+	}
+	if proposal.Action != SonarrSeriesAddLiveAction || proposal.ExpiresAt.Sub(proposal.CreatedAt) > 5*time.Minute {
+		return fmt.Errorf("invalid live series-add proposal")
+	}
+	return s.createProposal(ctx, proposal, authorize, true)
+}
+
+func (s *Store) createProposal(ctx context.Context, proposal ApprovalProposal, authorize func() (time.Time, bool), liveSeries bool) error {
 	if proposal.ID == "" || len(proposal.ID) > 128 ||
-		proposal.Action != EpisodeMetadataRefreshAction ||
+		(proposal.Action != EpisodeMetadataRefreshAction && proposal.Action != SonarrSeriesAddAction &&
+			!(liveSeries && proposal.Action == SonarrSeriesAddLiveAction)) ||
+		((proposal.Action == SonarrSeriesAddAction || proposal.Action == SonarrSeriesAddLiveAction) && !validSeriesAddTarget(proposal.TargetRef)) ||
 		!boundedApprovalRef(proposal.TargetRef) ||
 		!boundedApprovalRef(proposal.CreatorSessionRef) ||
 		!json.Valid([]byte(proposal.PreviewJSON)) ||
@@ -258,6 +327,15 @@ func (s *Store) CreateProposal(ctx context.Context, proposal ApprovalProposal) e
 		proposal.TargetRef, proposal.CreatedAt.UnixMilli()); err != nil {
 		return fmt.Errorf("could not save proposal audit event: %w", err)
 	}
+	if authorize != nil {
+		now, valid := authorize()
+		if !valid {
+			return ErrApprovalSessionExpired
+		}
+		if !now.Before(proposal.ExpiresAt) {
+			return approval.ErrExpiredProposal
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("could not commit approval proposal: %w", err)
 	}
@@ -274,7 +352,7 @@ func (s *Store) GetProposal(ctx context.Context, id string) (ApprovalProposal, e
 		Scan(&proposal.ID, &proposal.Action, &proposal.TargetRef, &proposal.PreviewJSON,
 			&proposal.CreatorSessionRef, &state, &createdAt, &expiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return ApprovalProposal{}, fmt.Errorf("approval proposal not found")
+		return ApprovalProposal{}, ErrProposalNotFound
 	}
 	if err != nil {
 		return ApprovalProposal{}, fmt.Errorf("could not read approval proposal: %w", err)
@@ -349,6 +427,12 @@ func (s *Store) SetLiveActionsEnabled(ctx context.Context, enabled bool, now tim
 	if changed != 1 {
 		return fmt.Errorf("live-action kill switch is missing")
 	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sonarr_series_add_rollout SET enabled = 0 WHERE id = 1`); err != nil {
+		return fmt.Errorf("could not disable series-add rollout: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sonarr_series_add_defaults SET enabled = 0 WHERE id = 1`); err != nil {
+		return fmt.Errorf("could not disable default series additions: %w", err)
+	}
 	if !enabled {
 		rows, err := tx.QueryContext(ctx, `SELECT id, target_ref, state FROM approval_proposals
 			WHERE state IN (?, ?)`, string(approval.Proposed), string(approval.Approved))
@@ -405,6 +489,12 @@ func (s *Store) EnableLiveTarget(ctx context.Context, itemID string, now time.Ti
 		return fmt.Errorf("could not begin live target authorization: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `UPDATE sonarr_series_add_defaults SET enabled = 0 WHERE id = 1`); err != nil {
+		return fmt.Errorf("could not disable default series additions: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sonarr_series_add_rollout SET enabled = 0 WHERE id = 1`); err != nil {
+		return fmt.Errorf("could not disable series-add rollout: %w", err)
+	}
 	var existing string
 	var consumed int
 	err = tx.QueryRowContext(ctx, `SELECT item_id, consumed FROM approval_rollout_authorization WHERE id = 1`).Scan(&existing, &consumed)
@@ -439,12 +529,131 @@ func (s *Store) EnableLiveTarget(ctx context.Context, itemID string, now time.Ti
 	return nil
 }
 
+// EnableLiveSeriesTarget binds one rollout to an exact TVDB ID and endpoint.
+func (s *Store) EnableLiveSeriesTarget(ctx context.Context, tvdbID int, endpointRef string, now time.Time) error {
+	target := fmt.Sprintf("sonarr:tvdb:%d", tvdbID)
+	if !validSeriesAddTarget(target) || !validSeriesEndpointReference(endpointRef) || now.IsZero() {
+		return fmt.Errorf("invalid live series-add authorization")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("could not begin series-add authorization: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `UPDATE sonarr_series_add_defaults SET enabled = 0 WHERE id = 1`); err != nil {
+		return fmt.Errorf("could not disable default series additions: %w", err)
+	}
+	var previous int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM approval_attempts WHERE server_ref = ?`,
+		sonarrSeriesAttemptScope).Scan(&previous); err != nil {
+		return fmt.Errorf("could not check previous series-add attempts: %w", err)
+	}
+	if previous != 0 {
+		return fmt.Errorf("previous series-add attempts require manual review")
+	}
+	var oldTarget, oldEndpoint string
+	var attempt sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT target_ref, endpoint_ref, attempt_id FROM sonarr_series_add_rollout WHERE id = 1`).
+		Scan(&oldTarget, &oldEndpoint, &attempt)
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO sonarr_series_add_rollout
+			(id, target_ref, endpoint_ref, enabled, created_at) VALUES (1, ?, ?, 1, ?)`,
+			target, endpointRef, now.UnixMilli()); err != nil {
+			return fmt.Errorf("could not bind series-add authorization: %w", err)
+		}
+	} else if err != nil {
+		return fmt.Errorf("could not read series-add authorization: %w", err)
+	} else {
+		if oldTarget != target || oldEndpoint != endpointRef || attempt.Valid {
+			return fmt.Errorf("series-add authorization is different or consumed")
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE sonarr_series_add_rollout SET enabled = 1 WHERE id = 1`); err != nil {
+			return fmt.Errorf("could not enable series-add authorization: %w", err)
+		}
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE approval_settings SET value = 1, updated_at = ?
+		WHERE key = 'live_actions_enabled'`, now.UnixMilli())
+	if err != nil {
+		return fmt.Errorf("could not enable live-action gate: %w", err)
+	}
+	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+		return fmt.Errorf("live-action kill switch is missing")
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("could not commit series-add authorization: %w", err)
+	}
+	return nil
+}
+
+// EnableDefaultSeriesAdds enables confirmed additions on one bound endpoint.
+func (s *Store) EnableDefaultSeriesAdds(ctx context.Context, endpointRef string) error {
+	if !validSeriesEndpointReference(endpointRef) {
+		return fmt.Errorf("invalid series-add endpoint reference")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("could not begin series-add authorization: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var oldEndpoint string
+	err = tx.QueryRowContext(ctx, `SELECT endpoint_ref FROM sonarr_series_add_rollout WHERE id = 1`).Scan(&oldEndpoint)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("could not check previous series endpoint: %w", err)
+	}
+	if err == nil && oldEndpoint != endpointRef {
+		return fmt.Errorf("previous series authorization is bound to a different endpoint")
+	}
+	err = tx.QueryRowContext(ctx, `SELECT endpoint_ref FROM sonarr_series_add_defaults WHERE id = 1`).Scan(&oldEndpoint)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, err = tx.ExecContext(ctx, `INSERT INTO sonarr_series_add_defaults(id, endpoint_ref, enabled) VALUES (1, ?, 1)`, endpointRef)
+	} else if err == nil {
+		if oldEndpoint != endpointRef {
+			return fmt.Errorf("series additions are bound to a different endpoint")
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE sonarr_series_add_defaults SET enabled = 1 WHERE id = 1`)
+	}
+	if err != nil {
+		return fmt.Errorf("could not enable series additions: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sonarr_series_add_rollout SET enabled = 0 WHERE id = 1`); err != nil {
+		return fmt.Errorf("could not disable previous series rollout: %w", err)
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE approval_settings SET value = 0 WHERE key = 'live_actions_enabled'`)
+	if err != nil {
+		return fmt.Errorf("could not disable other live actions: %w", err)
+	}
+	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+		return fmt.Errorf("live-action kill switch is missing")
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("could not commit series-add authorization: %w", err)
+	}
+	return nil
+}
+
 // TransitionProposal validates the lifecycle edge and evidence, then updates
 // current state and appends an audit event atomically.
 func (s *Store) TransitionProposal(ctx context.Context, id, attemptID string, to approval.State,
 	actorSessionRef, outcome string, evidence approval.Evidence, now time.Time) error {
+	return s.transitionProposal(ctx, id, attemptID, to, actorSessionRef, outcome, evidence, now, nil)
+}
+
+// TransitionProposalChecked rechecks the caller's session immediately before commit.
+func (s *Store) TransitionProposalChecked(ctx context.Context, id, attemptID string, to approval.State,
+	actorSessionRef, outcome string, evidence approval.Evidence, now time.Time, authorize func() (time.Time, bool)) error {
+	if authorize == nil {
+		return ErrApprovalSessionExpired
+	}
+	return s.transitionProposal(ctx, id, attemptID, to, actorSessionRef, outcome, evidence, now, authorize)
+}
+
+func (s *Store) transitionProposal(ctx context.Context, id, attemptID string, to approval.State,
+	actorSessionRef, outcome string, evidence approval.Evidence, now time.Time, authorize func() (time.Time, bool)) error {
 	if !boundedApprovalRef(actorSessionRef) || !validApprovalOutcome(outcome) {
 		return fmt.Errorf("invalid approval transition")
+	}
+	if to == approval.Dispatching {
+		return fmt.Errorf("dispatch requires an atomic claim")
 	}
 	if attemptID != "" && !boundedApprovalRef(attemptID) {
 		return fmt.Errorf("invalid approval attempt")
@@ -463,6 +672,13 @@ func (s *Store) TransitionProposal(ctx context.Context, id, attemptID string, to
 		return fmt.Errorf("could not read approval proposal: %w", err)
 	}
 	from := approval.State(state)
+	if from == approval.Dispatching || from == approval.Accepted || from == approval.Unknown {
+		if attemptID == "" {
+			return fmt.Errorf("dispatch outcome requires its attempt")
+		}
+	} else if attemptID != "" {
+		return fmt.Errorf("attempt is not valid for this approval transition")
+	}
 	if (to == approval.Approved || to == approval.Rejected || to == approval.Cancelled) && actorSessionRef != creator {
 		return fmt.Errorf("proposal change requires the creator session")
 	}
@@ -480,8 +696,8 @@ func (s *Store) TransitionProposal(ctx context.Context, id, attemptID string, to
 		return fmt.Errorf("approval proposal changed concurrently")
 	}
 	if attemptID != "" {
-		attemptResult, err := tx.ExecContext(ctx, `UPDATE approval_attempts SET state = ? WHERE id = ? AND proposal_id = ?`,
-			string(to), attemptID, id)
+		attemptResult, err := tx.ExecContext(ctx, `UPDATE approval_attempts SET state = ?
+			WHERE id = ? AND proposal_id = ? AND state = ?`, string(to), attemptID, id, state)
 		if err != nil {
 			return fmt.Errorf("could not update dispatch attempt: %w", err)
 		}
@@ -495,6 +711,15 @@ func (s *Store) TransitionProposal(ctx context.Context, id, attemptID string, to
 		VALUES (?, ?, 'proposal_transition', ?, ?, ?, ?, ?, ?)`,
 		id, attemptID, state, string(to), actorSessionRef, targetRef, outcome, now.UnixMilli()); err != nil {
 		return fmt.Errorf("could not save approval transition audit: %w", err)
+	}
+	if authorize != nil {
+		finalNow, valid := authorize()
+		if !valid {
+			return ErrApprovalSessionExpired
+		}
+		if to == approval.Approved && !finalNow.Before(time.UnixMilli(expiresAt)) {
+			return approval.ErrExpiredProposal
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("could not commit approval transition: %w", err)
@@ -526,14 +751,24 @@ func (s *Store) ClaimDispatch(ctx context.Context, id, attemptID,
 	if liveEnabled != 1 {
 		return fmt.Errorf("live actions are disabled")
 	}
-	var targetRef, creator string
+	var activeSeries int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sonarr_series_add_rollout WHERE id = 1 AND enabled = 1`).Scan(&activeSeries); err != nil {
+		return fmt.Errorf("could not check series-add rollout: %w", err)
+	}
+	if activeSeries != 0 {
+		return fmt.Errorf("series-add rollout is active")
+	}
+	var action, targetRef, creator string
 	var expiresAt int64
-	if err := tx.QueryRowContext(ctx, `SELECT target_ref, creator_session_ref, expires_at FROM approval_proposals
+	if err := tx.QueryRowContext(ctx, `SELECT action, target_ref, creator_session_ref, expires_at FROM approval_proposals
 		WHERE id = ? AND state = ?`, id, string(approval.Approved)).
-		Scan(&targetRef, &creator, &expiresAt); errors.Is(err, sql.ErrNoRows) {
+		Scan(&action, &targetRef, &creator, &expiresAt); errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("approval proposal is not approved")
 	} else if err != nil {
 		return fmt.Errorf("could not read approval proposal: %w", err)
+	}
+	if action != EpisodeMetadataRefreshAction {
+		return fmt.Errorf("unsupported dispatch action")
 	}
 	if creator != actorSessionRef {
 		return fmt.Errorf("dispatch requires the approving session")
@@ -625,8 +860,162 @@ func (s *Store) ClaimDispatch(ctx context.Context, id, attemptID,
 	return nil
 }
 
+// ClaimSeriesAdd atomically consumes the one-attempt series rollout.
+func (s *Store) ClaimSeriesAdd(ctx context.Context, id, attemptID, actorSessionRef, endpointRef string,
+	evidence approval.Evidence, authorize func() (time.Time, bool)) error {
+	if !validSeriesEndpointReference(endpointRef) {
+		return fmt.Errorf("invalid series-add endpoint reference")
+	}
+	return s.claimSeriesAddBound(ctx, id, attemptID, actorSessionRef, endpointRef, evidence, authorize)
+}
+
+func (s *Store) claimSeriesAddBound(ctx context.Context, id, attemptID, actorSessionRef, endpointRef string,
+	evidence approval.Evidence, authorize func() (time.Time, bool)) error {
+	return s.claimSeriesAddMode(ctx, id, attemptID, actorSessionRef, endpointRef, evidence, authorize, false)
+}
+
+// ClaimDefaultSeriesAdd allows successive targets while retaining durable attempt barriers.
+func (s *Store) ClaimDefaultSeriesAdd(ctx context.Context, id, attemptID, actorSessionRef, endpointRef string,
+	evidence approval.Evidence, authorize func() (time.Time, bool)) error {
+	if !validSeriesEndpointReference(endpointRef) {
+		return fmt.Errorf("invalid series-add endpoint reference")
+	}
+	return s.claimSeriesAddMode(ctx, id, attemptID, actorSessionRef, endpointRef, evidence, authorize, true)
+}
+
+func (s *Store) claimSeriesAddMode(ctx context.Context, id, attemptID, actorSessionRef, endpointRef string,
+	evidence approval.Evidence, authorize func() (time.Time, bool), general bool) error {
+	if !boundedApprovalRef(attemptID) || !boundedApprovalRef(actorSessionRef) || authorize == nil {
+		return fmt.Errorf("invalid series-add claim")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("could not begin series-add claim: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	now, valid := authorize()
+	if !valid {
+		return ErrApprovalSessionExpired
+	}
+	var action, target, creator string
+	var createdAt, expiresAt int64
+	if err := tx.QueryRowContext(ctx, `SELECT action, target_ref, creator_session_ref, created_at, expires_at
+		FROM approval_proposals WHERE id = ? AND state = ?`, id, string(approval.Approved)).
+		Scan(&action, &target, &creator, &createdAt, &expiresAt); errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("series-add proposal is not approved")
+	} else if err != nil {
+		return fmt.Errorf("could not read series-add proposal: %w", err)
+	}
+	if action != SonarrSeriesAddLiveAction || !validSeriesAddTarget(target) {
+		return fmt.Errorf("unsupported series-add proposal")
+	}
+	if creator != actorSessionRef {
+		return fmt.Errorf("series-add claim requires the approving session")
+	}
+	if now.IsZero() || now.Before(time.UnixMilli(createdAt)) {
+		return fmt.Errorf("invalid series-add claim time")
+	}
+	if general {
+		var authorizedEndpoint string
+		var enabled int
+		if err := tx.QueryRowContext(ctx, `SELECT endpoint_ref, enabled FROM sonarr_series_add_defaults WHERE id = 1`).
+			Scan(&authorizedEndpoint, &enabled); err != nil {
+			return fmt.Errorf("could not read default series authorization: %w", err)
+		}
+		if enabled != 1 || authorizedEndpoint != endpointRef {
+			return fmt.Errorf("series additions are disabled or bound to another endpoint")
+		}
+		var previous int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM approval_attempts a
+			JOIN approval_proposals p ON p.id = a.proposal_id
+			WHERE p.action = ? AND (p.target_ref = ? OR a.state IN (?, ?))`,
+			SonarrSeriesAddLiveAction, target, string(approval.Dispatching), string(approval.Unknown)).Scan(&previous); err != nil {
+			return fmt.Errorf("could not check previous series-add attempts: %w", err)
+		}
+		if previous != 0 {
+			return fmt.Errorf("series already attempted or another outcome needs review")
+		}
+	} else {
+		var authorizedTarget, authorizedEndpoint string
+		var enabled int
+		var claimed sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT target_ref, endpoint_ref, enabled, attempt_id
+			FROM sonarr_series_add_rollout WHERE id = 1`).Scan(&authorizedTarget, &authorizedEndpoint, &enabled, &claimed); errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("series-add rollout authorization is missing")
+		} else if err != nil {
+			return fmt.Errorf("could not read series-add rollout authorization: %w", err)
+		}
+		if enabled != 1 || authorizedTarget != target || authorizedEndpoint != endpointRef || claimed.Valid {
+			return fmt.Errorf("series-add rollout is disabled, different, or consumed")
+		}
+		var liveEnabled int
+		if err := tx.QueryRowContext(ctx, `SELECT value FROM approval_settings WHERE key = 'live_actions_enabled'`).Scan(&liveEnabled); err != nil {
+			return fmt.Errorf("could not read live-action kill switch: %w", err)
+		}
+		if liveEnabled != 1 {
+			return fmt.Errorf("live actions are disabled")
+		}
+		var previous int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM approval_attempts WHERE server_ref = ?`,
+			sonarrSeriesAttemptScope).Scan(&previous); err != nil {
+			return fmt.Errorf("could not check previous series-add attempts: %w", err)
+		}
+		if previous != 0 {
+			return fmt.Errorf("previous series-add attempts require manual review")
+		}
+	}
+	evidence.Unexpired = now.Before(time.UnixMilli(expiresAt))
+	if err := approval.ValidateEvidence(approval.Approved, approval.Dispatching, evidence); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE approval_proposals SET state = ? WHERE id = ? AND state = ?`,
+		string(approval.Dispatching), id, string(approval.Approved))
+	if err != nil {
+		return fmt.Errorf("could not claim series-add proposal: %w", err)
+	}
+	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+		return fmt.Errorf("series-add proposal changed concurrently")
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO approval_attempts
+		(id, proposal_id, server_ref, state, created_at) VALUES (?, ?, ?, ?, ?)`,
+		attemptID, id, sonarrSeriesAttemptScope, string(approval.Dispatching), now.UnixMilli()); err != nil {
+		return fmt.Errorf("could not persist series-add attempt: %w", err)
+	}
+	if !general {
+		result, err = tx.ExecContext(ctx, `UPDATE sonarr_series_add_rollout SET attempt_id = ?
+			WHERE id = 1 AND target_ref = ? AND endpoint_ref = ? AND enabled = 1 AND attempt_id IS NULL`, attemptID, target, endpointRef)
+		if err != nil {
+			return fmt.Errorf("could not consume series-add authorization: %w", err)
+		}
+		if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+			return fmt.Errorf("series-add authorization changed concurrently")
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO approval_audit
+		(proposal_id, attempt_id, event_type, from_state, to_state, actor_session_ref, target_ref, outcome, occurred_at)
+		VALUES (?, ?, 'dispatch_claim', ?, ?, ?, ?, 'dispatch_claimed', ?)`,
+		id, attemptID, string(approval.Approved), string(approval.Dispatching), actorSessionRef, target, now.UnixMilli()); err != nil {
+		return fmt.Errorf("could not save series-add claim audit: %w", err)
+	}
+	finalNow, valid := authorize()
+	if !valid {
+		return ErrApprovalSessionExpired
+	}
+	if finalNow.Before(now) {
+		return fmt.Errorf("invalid series-add claim time")
+	}
+	if !finalNow.Before(time.UnixMilli(expiresAt)) {
+		return approval.ErrExpiredProposal
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("could not commit series-add claim: %w", err)
+	}
+	return nil
+}
+
 // RecoverDispatching conservatively marks every persisted dispatch attempt as
-// unknown after restart. It never resends or automatically reconciles.
+// unknown. Call only when no other process can still be dispatching; it never
+// resends or automatically reconciles.
 func (s *Store) RecoverDispatching(ctx context.Context, now time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

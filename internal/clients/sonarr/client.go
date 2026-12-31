@@ -2,7 +2,11 @@ package sonarr
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"net"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -17,7 +21,9 @@ import (
 
 type Client struct {
 	*arr.Client
-	api *api.Client
+	api      *api.Client
+	endpoint string
+	http     *httpclient.Client
 }
 
 func New(service config.Service, http *httpclient.Client) (*Client, error) {
@@ -25,7 +31,47 @@ func New(service config.Service, http *httpclient.Client) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{Client: arr.New(client), api: client}, nil
+	return &Client{Client: arr.New(client), api: client, endpoint: strings.TrimRight(service.URL, "/"), http: http}, nil
+}
+
+// LiveSeriesEndpointReference binds the rollout to the configured endpoint.
+// The fingerprint is not proof of a Sonarr instance identity.
+func (c *Client) LiveSeriesEndpointReference() (string, error) {
+	u, err := url.Parse(c.endpoint)
+	if err != nil || c.http == nil || c.http.HTTP == nil {
+		return "", fmt.Errorf("invalid Sonarr endpoint")
+	}
+	if u.Scheme == "http" {
+		ip := net.ParseIP(u.Hostname())
+		if ip == nil || !ip.IsLoopback() {
+			return "", fmt.Errorf("live series additions require HTTPS or a literal loopback HTTP address")
+		}
+	} else if u.Scheme != "https" {
+		return "", fmt.Errorf("live series additions require HTTPS or a literal loopback HTTP address")
+	}
+	transport := c.http.HTTP.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	standard, ok := transport.(*http.Transport)
+	if !ok || standard.DialTLS != nil || standard.DialTLSContext != nil ||
+		(standard != http.DefaultTransport && (standard.Dial != nil || standard.DialContext != nil)) ||
+		(standard.TLSClientConfig != nil && (standard.TLSClientConfig.InsecureSkipVerify ||
+			(standard.TLSClientConfig.ServerName != "" && !strings.EqualFold(standard.TLSClientConfig.ServerName, u.Hostname())))) {
+		return "", fmt.Errorf("live series additions require a verified standard HTTP transport")
+	}
+	if u.Scheme == "http" && standard.Proxy != nil {
+		req, err := http.NewRequest(http.MethodGet, c.endpoint, nil)
+		if err != nil {
+			return "", fmt.Errorf("invalid Sonarr endpoint")
+		}
+		proxy, err := standard.Proxy(req)
+		if err != nil || proxy != nil {
+			return "", fmt.Errorf("live loopback Sonarr requests must not use a proxy")
+		}
+	}
+	sum := sha256.Sum256([]byte("marmalade-sonarr-endpoint-v1\x00" + c.endpoint))
+	return hex.EncodeToString(sum[:]), nil
 }
 
 type Statistics struct {

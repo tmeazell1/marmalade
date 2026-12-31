@@ -90,6 +90,11 @@ func New(cfg config.Config, http *httpclient.Client) (*Registry, error) {
 	if err := r.register(); err != nil {
 		return nil, fmt.Errorf("tool registration: %w", err)
 	}
+	if err := r.add(TierApprove, map[string]entry{
+		"add_series": {Definition{"add_series", "Request a series addition using a TVDB ID from lookup_series_candidates. The user must confirm before anything is added.", json.RawMessage(`{"type":"object","properties":{"tvdb_id":{"type":"integer","minimum":1,"maximum":2147483647}},"required":["tvdb_id"],"additionalProperties":false}`)}, r.prepareSeriesAdd},
+	}); err != nil {
+		return nil, fmt.Errorf("tool registration: %w", err)
+	}
 	return r, nil
 }
 
@@ -124,6 +129,20 @@ func (r *Registry) Definitions(role Role) []Definition {
 	return result
 }
 
+// DefinitionsForContext exposes the add request only to an authorized web turn.
+func (r *Registry) DefinitionsForContext(ctx context.Context, role Role) []Definition {
+	result := r.Definitions(role)
+	if role == Admin && !r.familyOnly && seriesAddRequest(ctx) != nil {
+		if tool, ok := r.entries["add_series"]; ok && tool.tier == TierApprove && !r.permitted(tool) {
+			def := tool.definition
+			def.Parameters = bytes.Clone(def.Parameters)
+			result = append(result, def)
+			sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
+		}
+	}
+	return result
+}
+
 // Execute enforces the role and input/output limits independently of the model.
 func (r *Registry) Execute(ctx context.Context, role Role, name string, args json.RawMessage) (json.RawMessage, error) {
 	if (role != Admin && role != Family) || (role == Family) != r.familyOnly {
@@ -136,7 +155,7 @@ func (r *Registry) Execute(ctx context.Context, role Role, name string, args jso
 	if !ok {
 		return nil, fmt.Errorf("unknown tool")
 	}
-	if !r.permitted(tool) {
+	if !r.permitted(tool) && !(role == Admin && name == "add_series" && tool.tier == TierApprove && seriesAddRequest(ctx) != nil) {
 		return nil, fmt.Errorf("tool not permitted by policy")
 	}
 	if len(args) == 0 || len(args) > maxArguments {

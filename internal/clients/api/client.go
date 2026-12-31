@@ -87,6 +87,14 @@ func (c *Client) Post(ctx context.Context, path string, query url.Values, body i
 }
 
 func (c *Client) PostStatus(ctx context.Context, path string, query url.Values, body io.Reader) (int, []byte, error) {
+	return c.postStatus(ctx, path, query, body, "application/x-www-form-urlencoded")
+}
+
+func (c *Client) PostJSONStatus(ctx context.Context, path string, body io.Reader) (int, []byte, error) {
+	return c.postStatus(ctx, path, nil, body, "application/json")
+}
+
+func (c *Client) postStatus(ctx context.Context, path string, query url.Values, body io.Reader, contentType string) (int, []byte, error) {
 	if query == nil {
 		query = make(url.Values)
 	}
@@ -104,7 +112,7 @@ func (c *Client) PostStatus(ctx context.Context, path string, query url.Values, 
 	case JellyfinToken:
 		req.Header.Set("Authorization", `MediaBrowser Token="`+string(c.key)+`"`)
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Content-Type", contentType)
 	return c.client.DoStatus(req, c.name, responseLimit)
 }
 

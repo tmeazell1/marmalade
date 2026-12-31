@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -73,9 +72,8 @@ func TestHistoryFailureKeepsAnswerWithVisibleError(t *testing.T) {
 	if !strings.Contains(output.String(), "Marmalade: answer") || !strings.Contains(output.String(), "Error: could not persist chat history") {
 		t.Fatalf("CLI hid the answer or persistence failure: %s", output.String())
 	}
-	web := &Web{session: recorder}
-	response := httptest.NewRecorder()
-	web.handleChat(response, httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{"message":"question"}`)))
+	web := newTestWeb(t, recorder)
+	response := post(web, "/api/chat", `{"message":"question"}`, signIn(t, web))
 	var body struct {
 		Answer string `json:"answer"`
 		Error  string `json:"error"`

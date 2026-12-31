@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -563,6 +564,512 @@ func TestClaimChecksSessionAndAuthorizationBeforeConsuming(t *testing.T) {
 	}
 	if err := s.ClaimDispatch(ctx, proposal.ID, "owner", "owner", evidence, testClaimTime(now)); err != nil {
 		t.Fatalf("rejected claims consumed authorization: %v", err)
+	}
+}
+
+func TestCheckedSeriesProposalRollsBackOnSessionExpiry(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	now := time.Now().Truncate(time.Millisecond)
+	proposal := ApprovalProposal{ID: "series", Action: SonarrSeriesAddAction, TargetRef: "sonarr:tvdb:123",
+		PreviewJSON: `{}`, CreatorSessionRef: "owner", State: approval.Proposed,
+		CreatedAt: now, ExpiresAt: now.Add(time.Minute)}
+	invalid := func() (time.Time, bool) { return now, false }
+	if err := s.CreateProposalChecked(ctx, proposal, invalid); !errors.Is(err, ErrApprovalSessionExpired) {
+		t.Fatalf("expired session created proposal: %v", err)
+	}
+	if _, err := s.GetProposal(ctx, proposal.ID); !errors.Is(err, ErrProposalNotFound) {
+		t.Fatalf("rolled-back proposal persisted: %v", err)
+	}
+	if err := s.CreateProposal(ctx, proposal); err != nil {
+		t.Fatal(err)
+	}
+	evidence := approval.Evidence{AdminSessionValid: true, ExactPreview: true}
+	if err := s.TransitionProposalChecked(ctx, proposal.ID, "", approval.Approved, "owner", "approved", evidence, now, invalid); !errors.Is(err, ErrApprovalSessionExpired) {
+		t.Fatalf("expired session confirmed proposal: %v", err)
+	}
+	expired := func() (time.Time, bool) { return now.Add(time.Minute), true }
+	if err := s.TransitionProposalChecked(ctx, proposal.ID, "", approval.Approved, "owner", "approved", evidence, now, expired); !errors.Is(err, approval.ErrExpiredProposal) {
+		t.Fatalf("expired proposal was confirmed: %v", err)
+	}
+	got, err := s.GetProposal(ctx, proposal.ID)
+	events, auditErr := s.ApprovalAuditEvents(ctx, proposal.ID)
+	if err != nil || auditErr != nil || got.State != approval.Proposed || len(events) != 1 {
+		t.Fatalf("failed transition persisted: state=%s events=%d", got.State, len(events))
+	}
+}
+
+func TestSeriesProposalRejectsNoncanonicalTarget(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	now := time.Now()
+	for _, target := range []string{"sonarr:tvdb:0", "sonarr:tvdb:0123", "sonarr:tvdb:2147483648", testApprovalTarget} {
+		proposal := ApprovalProposal{ID: "series", Action: SonarrSeriesAddAction, TargetRef: target,
+			PreviewJSON: `{}`, CreatorSessionRef: "owner", State: approval.Proposed,
+			CreatedAt: now, ExpiresAt: now.Add(time.Minute)}
+		if err := s.CreateProposal(ctx, proposal); err == nil {
+			t.Fatalf("accepted noncanonical series target %q", target)
+		}
+	}
+}
+
+func TestSeriesProposalCannotUseEpisodeDispatch(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	now := time.Now().Truncate(time.Millisecond)
+	if err := s.EnableLiveTarget(ctx, testApprovalItem, now); err != nil {
+		t.Fatal(err)
+	}
+	proposal := ApprovalProposal{ID: "series", Action: SonarrSeriesAddAction, TargetRef: "sonarr:tvdb:123",
+		PreviewJSON: `{}`, CreatorSessionRef: "owner", State: approval.Proposed,
+		CreatedAt: now, ExpiresAt: now.Add(time.Minute)}
+	if err := s.CreateProposal(ctx, proposal); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TransitionProposal(ctx, proposal.ID, "", approval.Approved, "owner", "approved",
+		approval.Evidence{AdminSessionValid: true, ExactPreview: true}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE approval_proposals SET target_ref = ? WHERE id = ?`, testApprovalTarget, proposal.ID); err != nil {
+		t.Fatal(err)
+	}
+	evidence := approval.Evidence{AdminSessionValid: true, ExactPreview: true, DispatchChecksComplete: true,
+		LiveActionsEnabled: true, AllowlistVerified: true, ActorAuthorized: true, RateLimitAvailable: true, AuditAvailable: true}
+	if err := s.ClaimDispatch(ctx, proposal.ID, "attempt", "owner", evidence, testClaimTime(now)); err == nil {
+		t.Fatal("series proposal used the episode dispatch path")
+	}
+}
+
+func seedFutureSeriesProposal(t *testing.T, s *Store, id, target string, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	proposal := ApprovalProposal{ID: id, Action: SonarrSeriesAddLiveAction, TargetRef: target,
+		PreviewJSON: `{}`, CreatorSessionRef: "owner", State: approval.Proposed,
+		CreatedAt: now, ExpiresAt: now.Add(time.Minute)}
+	if err := s.CreateLiveSeriesProposalChecked(ctx, proposal, testClaimTime(now)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TransitionProposal(ctx, id, "", approval.Approved, "owner", "approved",
+		approval.Evidence{AdminSessionValid: true, ExactPreview: true}, now); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func seriesClaimEvidence() approval.Evidence {
+	return approval.Evidence{AdminSessionValid: true, ExactPreview: true, DispatchChecksComplete: true,
+		LiveActionsEnabled: true, AllowlistVerified: true, ActorAuthorized: true,
+		RateLimitAvailable: true, AuditAvailable: true}
+}
+
+func TestLiveSeriesRolloutBindsTargetAndEndpoint(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	now := time.Now().Truncate(time.Millisecond)
+	endpoint := strings.Repeat("a", 64)
+	other := strings.Repeat("b", 64)
+	if err := s.EnableLiveSeriesTarget(ctx, 123, endpoint, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnableLiveSeriesTarget(ctx, 123, endpoint, now); err != nil {
+		t.Fatalf("same authorization was not reusable before a claim: %v", err)
+	}
+	if err := s.EnableLiveSeriesTarget(ctx, 456, endpoint, now); err == nil {
+		t.Fatal("a different target replaced the authorization")
+	}
+	if err := s.EnableLiveSeriesTarget(ctx, 123, other, now); err == nil {
+		t.Fatal("a different endpoint replaced the authorization")
+	}
+	proposal := ApprovalProposal{ID: "live", Action: SonarrSeriesAddLiveAction, TargetRef: "sonarr:tvdb:123",
+		PreviewJSON: `{}`, CreatorSessionRef: "owner", State: approval.Proposed,
+		CreatedAt: now, ExpiresAt: now.Add(5 * time.Minute)}
+	if err := s.CreateLiveSeriesProposalChecked(ctx, proposal, testClaimTime(now)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TransitionProposalChecked(ctx, proposal.ID, "", approval.Approved, "owner", "approved",
+		approval.Evidence{AdminSessionValid: true, ExactPreview: true}, now, testClaimTime(now)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClaimSeriesAdd(ctx, proposal.ID, "wrong", "owner", other, seriesClaimEvidence(), testClaimTime(now)); err == nil {
+		t.Fatal("a different endpoint claimed the rollout")
+	}
+	if err := s.ClaimSeriesAdd(ctx, proposal.ID, "attempt", "owner", endpoint, seriesClaimEvidence(), testClaimTime(now)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnableLiveSeriesTarget(ctx, 123, endpoint, now); err == nil {
+		t.Fatal("a consumed rollout was re-enabled")
+	}
+}
+
+func (s *Store) claimSeriesAdd(ctx context.Context, id, attemptID, actor string,
+	evidence approval.Evidence, authorize func() (time.Time, bool)) error {
+	return s.claimSeriesAddBound(ctx, id, attemptID, actor, "", evidence, authorize)
+}
+
+func TestSeriesAddClaimRejectsTestConfirmationAndMissingGates(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	now := time.Now().Truncate(time.Millisecond)
+	target := "sonarr:tvdb:123"
+	proposal := ApprovalProposal{ID: "test", Action: SonarrSeriesAddLiveAction, TargetRef: target,
+		PreviewJSON: `{}`, CreatorSessionRef: "owner", State: approval.Proposed,
+		CreatedAt: now, ExpiresAt: now.Add(time.Minute)}
+	if err := s.CreateProposal(ctx, proposal); err == nil {
+		t.Fatal("generic API accepted a live series-add proposal")
+	}
+	proposal.Action = SonarrSeriesAddAction
+	if err := s.CreateProposal(ctx, proposal); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TransitionProposal(ctx, proposal.ID, "", approval.Approved, "owner", "approved",
+		approval.Evidence{AdminSessionValid: true, ExactPreview: true}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO sonarr_series_add_rollout(id, target_ref, enabled, created_at)
+		VALUES (1, ?, 1, ?)`, target, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.claimSeriesAdd(ctx, proposal.ID, "test-attempt", "owner", seriesClaimEvidence(), testClaimTime(now)); err == nil {
+		t.Fatal("test-only confirmation authorized a live attempt")
+	}
+	seedFutureSeriesProposal(t, s, "future", target, now)
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM sonarr_series_add_rollout WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.claimSeriesAdd(ctx, "future", "missing", "owner", seriesClaimEvidence(), testClaimTime(now)); err == nil {
+		t.Fatal("claim succeeded without a rollout authorization")
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO sonarr_series_add_rollout(id, target_ref, enabled, created_at)
+		VALUES (1, ?, 0, ?)`, target, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.claimSeriesAdd(ctx, "future", "disabled", "owner", seriesClaimEvidence(), testClaimTime(now)); err == nil {
+		t.Fatal("claim succeeded while the series switch was disabled")
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE sonarr_series_add_rollout SET enabled = 1, target_ref = 'sonarr:tvdb:456'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.claimSeriesAdd(ctx, "future", "different", "owner", seriesClaimEvidence(), testClaimTime(now)); err == nil {
+		t.Fatal("claim succeeded for a different authorized target")
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE sonarr_series_add_rollout SET target_ref = ?`, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.claimSeriesAdd(ctx, "future", "global-disabled", "owner", seriesClaimEvidence(), testClaimTime(now)); err == nil {
+		t.Fatal("claim succeeded while the global switch was disabled")
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE approval_settings SET value = 1 WHERE key = 'live_actions_enabled'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.claimSeriesAdd(ctx, "future", "other", "other", seriesClaimEvidence(), testClaimTime(now)); err == nil {
+		t.Fatal("another session claimed the proposal")
+	}
+	if err := s.claimSeriesAdd(ctx, "future", "early", "owner", seriesClaimEvidence(), testClaimTime(now.Add(-time.Millisecond))); err == nil {
+		t.Fatal("claim succeeded before proposal creation")
+	}
+	checks := 0
+	revoked := func() (time.Time, bool) { checks++; return now, checks == 1 }
+	if err := s.claimSeriesAdd(ctx, "future", "revoked", "owner", seriesClaimEvidence(), revoked); !errors.Is(err, ErrApprovalSessionExpired) || checks != 2 {
+		t.Fatalf("revoked session was not rejected at commit: checks=%d err=%v", checks, err)
+	}
+	checks = 0
+	expired := func() (time.Time, bool) { checks++; return now.Add(time.Duration(checks-1) * time.Minute), true }
+	if err := s.claimSeriesAdd(ctx, "future", "expired", "owner", seriesClaimEvidence(), expired); !errors.Is(err, approval.ErrExpiredProposal) || checks != 2 {
+		t.Fatalf("expiry during claim was not rejected: checks=%d err=%v", checks, err)
+	}
+	checks = 0
+	clockBack := func() (time.Time, bool) { checks++; return now.Add(-time.Duration(checks-1) * time.Millisecond), true }
+	if err := s.claimSeriesAdd(ctx, "future", "clock-back", "owner", seriesClaimEvidence(), clockBack); err == nil || checks != 2 {
+		t.Fatalf("backwards clock was not rejected: checks=%d err=%v", checks, err)
+	}
+	incomplete := seriesClaimEvidence()
+	incomplete.AllowlistVerified = false
+	if err := s.claimSeriesAdd(ctx, "future", "incomplete", "owner", incomplete, testClaimTime(now)); !errors.Is(err, approval.ErrIncompleteChecks) {
+		t.Fatalf("incomplete evidence was not rejected: %v", err)
+	}
+	var attempts int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM approval_attempts`).Scan(&attempts); err != nil || attempts != 0 {
+		t.Fatalf("failed claims persisted attempts: count=%d err=%v", attempts, err)
+	}
+	got, err := s.GetProposal(ctx, "future")
+	events, auditErr := s.ApprovalAuditEvents(ctx, "future")
+	if err != nil || auditErr != nil || got.State != approval.Approved || len(events) != 2 {
+		t.Fatalf("failed claims changed proposal or audit: state=%s events=%d err=%v auditErr=%v", got.State, len(events), err, auditErr)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO approval_attempts(id, proposal_id, server_ref, state, created_at)
+		VALUES ('collision', 'test', 'other', ?, ?)`, string(approval.Failed), now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.claimSeriesAdd(ctx, "future", "collision", "owner", seriesClaimEvidence(), testClaimTime(now)); err == nil {
+		t.Fatal("attempt ID collision did not block the claim")
+	}
+	got, err = s.GetProposal(ctx, "future")
+	var claimed sql.NullString
+	claimErr := s.db.QueryRowContext(ctx, `SELECT attempt_id FROM sonarr_series_add_rollout WHERE id = 1`).Scan(&claimed)
+	events, auditErr = s.ApprovalAuditEvents(ctx, "future")
+	if err != nil || claimErr != nil || auditErr != nil || got.State != approval.Approved || claimed.Valid || len(events) != 2 {
+		t.Fatalf("failed insert did not roll back: state=%s claimed=%t events=%d err=%v claimErr=%v auditErr=%v",
+			got.State, claimed.Valid, len(events), err, claimErr, auditErr)
+	}
+	if err := s.claimSeriesAdd(ctx, "future", "valid", "owner", seriesClaimEvidence(), testClaimTime(now)); err != nil {
+		t.Fatalf("failed claims consumed authorization: %v", err)
+	}
+}
+
+func TestSeriesAddOutcomeNeverAllowsAnotherAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		state    approval.State
+		outcome  string
+		evidence approval.Evidence
+	}{
+		{approval.Accepted, "accepted", approval.Evidence{VerifiedAcceptance: true}},
+		{approval.Failed, "failed", approval.Evidence{DefiniteRejection: true}},
+		{approval.Unknown, "unknown", approval.Evidence{AmbiguousResponse: true}},
+	} {
+		t.Run(string(tc.state), func(t *testing.T) {
+			s, ctx := open(t), context.Background()
+			now := time.Now().Truncate(time.Millisecond)
+			target := "sonarr:tvdb:123"
+			seedFutureSeriesProposal(t, s, "first", target, now)
+			seedFutureSeriesProposal(t, s, "second", target, now)
+			if _, err := s.db.ExecContext(ctx, `INSERT INTO sonarr_series_add_rollout(id, target_ref, enabled, created_at)
+				VALUES (1, ?, 1, ?)`, target, now.UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.db.ExecContext(ctx, `UPDATE approval_settings SET value = 1 WHERE key = 'live_actions_enabled'`); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.claimSeriesAdd(ctx, "first", "attempt", "owner", seriesClaimEvidence(), testClaimTime(now)); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.TransitionProposal(ctx, "first", "attempt", tc.state, "owner", tc.outcome, tc.evidence, now); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.db.ExecContext(ctx, `UPDATE sonarr_series_add_rollout SET attempt_id = NULL`); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.claimSeriesAdd(ctx, "second", "retry", "owner", seriesClaimEvidence(), testClaimTime(now)); err == nil {
+				t.Fatalf("a %s attempt allowed another claim", tc.state)
+			}
+		})
+	}
+}
+
+func TestSeriesAddClaimPersistsAcrossStoresAndRecovery(t *testing.T) {
+	ctx, now := context.Background(), time.Now().Truncate(time.Millisecond)
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	first, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = first.Close() }()
+	second, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = second.Close() }()
+	target := "sonarr:tvdb:123"
+	for _, id := range []string{"p1", "p2"} {
+		seedFutureSeriesProposal(t, first, id, target, now)
+	}
+	if _, err := first.db.ExecContext(ctx, `INSERT INTO sonarr_series_add_rollout(id, target_ref, enabled, created_at)
+		VALUES (1, ?, 1, ?)`, target, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.db.ExecContext(ctx, `UPDATE approval_settings SET value = 1 WHERE key = 'live_actions_enabled'`); err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan error, 2)
+	start := make(chan struct{})
+	go func() {
+		<-start
+		results <- first.claimSeriesAdd(ctx, "p1", "a1", "owner", seriesClaimEvidence(), testClaimTime(now))
+	}()
+	go func() {
+		<-start
+		results <- second.claimSeriesAdd(ctx, "p2", "a2", "owner", seriesClaimEvidence(), testClaimTime(now))
+	}()
+	close(start)
+	a, b := <-results, <-results
+	if (a == nil) == (b == nil) {
+		t.Fatalf("expected exactly one series-add claim, got %v and %v", a, b)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if err := reopened.RecoverDispatching(ctx, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var proposalID, attemptID, attemptState string
+	if err := reopened.db.QueryRowContext(ctx, `SELECT proposal_id, id, state FROM approval_attempts WHERE server_ref = ?`,
+		sonarrSeriesAttemptScope).Scan(&proposalID, &attemptID, &attemptState); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reopened.GetProposal(ctx, proposalID)
+	events, auditErr := reopened.ApprovalAuditEvents(ctx, proposalID)
+	if err != nil || auditErr != nil || got.State != approval.Unknown || attemptState != string(approval.Unknown) ||
+		len(events) != 4 || events[3].AttemptID != attemptID || events[3].Outcome != "unknown_on_restart" {
+		t.Fatalf("interrupted claim not recovered: state=%s attempt=%s events=%d err=%v auditErr=%v",
+			got.State, attemptState, len(events), err, auditErr)
+	}
+	// Even accidentally re-arming the rollout row cannot erase the prior attempt.
+	if _, err := reopened.db.ExecContext(ctx, `UPDATE sonarr_series_add_rollout SET attempt_id = NULL, enabled = 1`); err != nil {
+		t.Fatal(err)
+	}
+	remaining := "p1"
+	if proposalID == remaining {
+		remaining = "p2"
+	}
+	if err := reopened.claimSeriesAdd(ctx, remaining, "retry", "owner", seriesClaimEvidence(), testClaimTime(now)); err == nil {
+		t.Fatal("unknown attempt was retried after reopening and re-arming")
+	}
+	seedFutureSeriesProposal(t, reopened, "different", "sonarr:tvdb:456", now)
+	if _, err := reopened.db.ExecContext(ctx, `UPDATE sonarr_series_add_rollout SET target_ref = 'sonarr:tvdb:456'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.claimSeriesAdd(ctx, "different", "another-target", "owner", seriesClaimEvidence(), testClaimTime(now)); err == nil {
+		t.Fatal("a different target bypassed the global series attempt barrier")
+	}
+	var count int
+	if err := reopened.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM approval_attempts WHERE server_ref = ?`, sonarrSeriesAttemptScope).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("unexpected series attempt count: count=%d err=%v", count, err)
+	}
+}
+
+func TestSeriesAddKillSwitchDisablesRollout(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	now := time.Now()
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO sonarr_series_add_rollout(id, target_ref, enabled, created_at)
+		VALUES (1, 'sonarr:tvdb:123', 1, ?)`, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetLiveActionsEnabled(ctx, false, now); err != nil {
+		t.Fatal(err)
+	}
+	var enabled int
+	if err := s.db.QueryRowContext(ctx, `SELECT enabled FROM sonarr_series_add_rollout WHERE id = 1`).Scan(&enabled); err != nil || enabled != 0 {
+		t.Fatalf("series rollout still enabled: value=%d err=%v", enabled, err)
+	}
+}
+
+func TestGenericTransitionCannotClaimDispatch(t *testing.T) {
+	for _, action := range []string{EpisodeMetadataRefreshAction, SonarrSeriesAddAction} {
+		t.Run(action, func(t *testing.T) {
+			s, ctx := open(t), context.Background()
+			now := time.Now().Truncate(time.Millisecond)
+			target := testApprovalTarget
+			if action == SonarrSeriesAddAction {
+				target = "sonarr:tvdb:123"
+			}
+			proposal := ApprovalProposal{ID: "proposal", Action: action, TargetRef: target,
+				PreviewJSON: `{}`, CreatorSessionRef: "owner", State: approval.Proposed,
+				CreatedAt: now, ExpiresAt: now.Add(time.Minute)}
+			if err := s.CreateProposal(ctx, proposal); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.TransitionProposal(ctx, proposal.ID, "", approval.Approved, "owner", "approved",
+				approval.Evidence{AdminSessionValid: true, ExactPreview: true}, now); err != nil {
+				t.Fatal(err)
+			}
+			evidence := approval.Evidence{AdminSessionValid: true, ExactPreview: true, DispatchChecksComplete: true,
+				LiveActionsEnabled: true, AllowlistVerified: true, ActorAuthorized: true,
+				RateLimitAvailable: true, AuditAvailable: true}
+			if err := s.TransitionProposal(ctx, proposal.ID, "", approval.Dispatching, "owner", "dispatch_claimed", evidence, now); err == nil {
+				t.Fatal("generic transition bypassed dispatch claim")
+			}
+			if err := s.TransitionProposalChecked(ctx, proposal.ID, "", approval.Dispatching, "owner", "dispatch_claimed", evidence, now, testClaimTime(now)); err == nil {
+				t.Fatal("checked transition bypassed dispatch claim")
+			}
+			got, err := s.GetProposal(ctx, proposal.ID)
+			events, auditErr := s.ApprovalAuditEvents(ctx, proposal.ID)
+			if err != nil || auditErr != nil || got.State != approval.Approved || len(events) != 2 {
+				t.Fatalf("rejected dispatch changed proposal or audit: state=%s events=%d err=%v auditErr=%v", got.State, len(events), err, auditErr)
+			}
+		})
+	}
+}
+
+func TestDispatchOutcomeRequiresMatchingAttempt(t *testing.T) {
+	ctx, now := context.Background(), time.Now().Truncate(time.Millisecond)
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	proposal := ApprovalProposal{ID: "proposal", Action: EpisodeMetadataRefreshAction,
+		TargetRef: testApprovalTarget, PreviewJSON: `{}`, CreatorSessionRef: "owner",
+		State: approval.Proposed, CreatedAt: now, ExpiresAt: now.Add(time.Minute)}
+	if err := s.CreateProposal(ctx, proposal); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TransitionProposal(ctx, proposal.ID, "", approval.Approved, "owner", "approved",
+		approval.Evidence{AdminSessionValid: true, ExactPreview: true}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnableLiveTarget(ctx, testApprovalItem, now); err != nil {
+		t.Fatal(err)
+	}
+	evidence := approval.Evidence{AdminSessionValid: true, ExactPreview: true, DispatchChecksComplete: true,
+		LiveActionsEnabled: true, AllowlistVerified: true, ActorAuthorized: true,
+		RateLimitAvailable: true, AuditAvailable: true}
+	if err := s.ClaimDispatch(ctx, proposal.ID, "attempt", "owner", evidence, testClaimTime(now)); err != nil {
+		t.Fatal(err)
+	}
+	unknown := approval.Evidence{AmbiguousResponse: true}
+	for _, attempt := range []string{"", "wrong"} {
+		if err := s.TransitionProposal(ctx, proposal.ID, attempt, approval.Unknown, "owner", "unknown", unknown, now); err == nil {
+			t.Fatalf("outcome accepted without matching attempt %q", attempt)
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE approval_attempts SET state = ? WHERE id = ?`, string(approval.Accepted), "attempt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TransitionProposal(ctx, proposal.ID, "attempt", approval.Unknown, "owner", "unknown", unknown, now); err == nil {
+		t.Fatal("outcome accepted for attempt in a different state")
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE approval_attempts SET state = ? WHERE id = ?`, string(approval.Dispatching), "attempt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TransitionProposal(ctx, proposal.ID, "attempt", approval.Unknown, "owner", "unknown", unknown, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	got, err := reopened.GetProposal(ctx, proposal.ID)
+	var attemptState string
+	attemptErr := reopened.db.QueryRowContext(ctx, `SELECT state FROM approval_attempts WHERE id = ?`, "attempt").Scan(&attemptState)
+	events, auditErr := reopened.ApprovalAuditEvents(ctx, proposal.ID)
+	if err != nil || attemptErr != nil || auditErr != nil || got.State != approval.Unknown || attemptState != string(approval.Unknown) ||
+		len(events) != 4 || events[3].AttemptID != "attempt" || events[3].Outcome != "unknown" {
+		t.Fatalf("unknown outcome not durable: proposal=%s attempt=%s events=%d err=%v attemptErr=%v auditErr=%v",
+			got.State, attemptState, len(events), err, attemptErr, auditErr)
+	}
+	freshNow := now.Add(30 * time.Minute)
+	fresh := ApprovalProposal{ID: "fresh", Action: EpisodeMetadataRefreshAction,
+		TargetRef: testApprovalTarget, PreviewJSON: `{}`, CreatorSessionRef: "owner",
+		State: approval.Proposed, CreatedAt: freshNow, ExpiresAt: freshNow.Add(time.Minute)}
+	if err := reopened.CreateProposal(ctx, fresh); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.TransitionProposal(ctx, fresh.ID, "", approval.Approved, "owner", "approved",
+		approval.Evidence{AdminSessionValid: true, ExactPreview: true}, freshNow); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.ClaimDispatch(ctx, fresh.ID, "retry", "owner", evidence, testClaimTime(freshNow)); err == nil {
+		t.Fatal("new proposal retried an unknown attempt after restart")
+	}
+	var attempts int
+	if err := reopened.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM approval_attempts`).Scan(&attempts); err != nil || attempts != 1 {
+		t.Fatalf("unexpected attempt count after retry: count=%d err=%v", attempts, err)
 	}
 }
 

@@ -65,6 +65,10 @@ type options struct {
 	enableLiveActions  bool
 	confirmLiveActions bool
 	liveItemID         string
+	enableLiveSeries   bool
+	confirmLiveSeries  bool
+	liveSeriesTVDBID   int
+	disableLiveSeries  bool
 
 	interval, stallAfter     time.Duration
 	notify, once, testNotify bool
@@ -101,6 +105,10 @@ func parseOptions(command string, args []string, errOut io.Writer) (options, boo
 			flags.BoolVar(&o.enableLiveActions, "enable-live-actions", false, "enable exact-target live dispatch for this serve process")
 			flags.BoolVar(&o.confirmLiveActions, "confirm-live-actions", false, "confirm the exact-target live dispatch authorization")
 			flags.StringVar(&o.liveItemID, "live-item-id", "", "exact Jellyfin episode item ID authorized for live dispatch")
+			flags.BoolVar(&o.enableLiveSeries, "enable-live-series-add", false, "enable one exact-target Sonarr series-add attempt")
+			flags.BoolVar(&o.confirmLiveSeries, "confirm-live-series-add", false, "confirm the live series-add rollout authorization")
+			flags.IntVar(&o.liveSeriesTVDBID, "live-series-tvdb-id", 0, "exact TVDB ID authorized for the live series add")
+			flags.BoolVar(&o.disableLiveSeries, "disable-live-series-add", false, "disable live series additions")
 		}
 	case "watch":
 		flags.StringVar(&o.statePath, "state-db", "", "findings database path (default: user configuration directory)")
@@ -394,7 +402,35 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 			report(errOut, "Could not close history database:", err)
 		}
 	}()
-	if o.enableLiveActions || o.confirmLiveActions || o.liveItemID != "" {
+	seriesRequested := o.enableLiveSeries || o.confirmLiveSeries || o.liveSeriesTVDBID != 0
+	episodeRequested := o.enableLiveActions || o.confirmLiveActions || o.liveItemID != ""
+	if seriesRequested && episodeRequested {
+		report(errOut, "Series-add and episode-refresh rollouts cannot be enabled together.")
+		return 1
+	}
+	if seriesRequested && o.disableLiveSeries {
+		report(errOut, "Live series additions cannot be enabled and disabled together.")
+		return 1
+	}
+	defaultSeries := command == "serve" && !seriesRequested && !episodeRequested && !o.disableLiveSeries
+	var sonarrClient *sonarr.Client
+	var seriesEndpointRef string
+	if seriesRequested {
+		if !o.enableLiveSeries || !o.confirmLiveSeries || o.liveSeriesTVDBID < 1 || int64(o.liveSeriesTVDBID) > 2147483647 {
+			report(errOut, "Live series rollout requires --enable-live-series-add, --confirm-live-series-add, and a valid --live-series-tvdb-id.")
+			return 1
+		}
+		sonarrClient, err = sonarr.New(cfg.Sonarr, httpClient)
+		if err != nil {
+			report(errOut, "Could not initialize Sonarr client:", err)
+			return 1
+		}
+		seriesEndpointRef, err = sonarrClient.LiveSeriesEndpointReference()
+		if err != nil {
+			report(errOut, "Live Sonarr endpoint is not eligible:", err)
+			return 1
+		}
+	} else if episodeRequested {
 		if !o.enableLiveActions || !o.confirmLiveActions || o.liveItemID == "" {
 			report(errOut, "Exact live rollout requires --enable-live-actions, --confirm-live-actions, and --live-item-id.")
 			return 1
@@ -406,6 +442,21 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 		if err := state.EnableLiveTarget(ctx, o.liveItemID, time.Now()); err != nil {
 			report(errOut, "Could not enable exact live actions:", err)
 			return 1
+		}
+	} else if defaultSeries {
+		sonarrClient, err = sonarr.New(cfg.Sonarr, httpClient)
+		if err != nil {
+			report(errOut, "Could not initialize Sonarr client:", err)
+			return 1
+		}
+		seriesEndpointRef, err = sonarrClient.LiveSeriesEndpointReference()
+		if err != nil {
+			report(errOut, "Live series additions unavailable; preview only:", err)
+			defaultSeries = false
+			if err := state.SetLiveActionsEnabled(ctx, false, time.Now()); err != nil {
+				report(errOut, "Could not disable live actions:", err)
+				return 1
+			}
 		}
 	} else if err := state.SetLiveActionsEnabled(ctx, false, time.Now()); err != nil {
 		report(errOut, "Could not keep live actions disabled:", err)
@@ -444,12 +495,20 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 		report(errOut, "Could not initialize web chat:", err)
 		return 1
 	}
-	sonarrClient, err := sonarr.New(cfg.Sonarr, httpClient)
-	if err != nil {
-		report(errOut, "Could not initialize Sonarr preview client:", err)
-		return 1
+	if sonarrClient == nil {
+		sonarrClient, err = sonarr.New(cfg.Sonarr, httpClient)
+		if err != nil {
+			report(errOut, "Could not initialize Sonarr preview client:", err)
+			return 1
+		}
 	}
-	handler, err = chat.NewWebWithSeriesAddPreview(handler, sonarrClient, cfg.Redactor())
+	if defaultSeries {
+		handler, err = chat.NewWebWithDefaultSeriesAdds(handler, sonarrClient, cfg.Redactor())
+	} else if o.enableLiveSeries {
+		handler, err = chat.NewWebWithLiveSeriesTarget(handler, sonarrClient, cfg.Redactor(), o.liveSeriesTVDBID)
+	} else {
+		handler, err = chat.NewWebWithSeriesAddPreview(handler, sonarrClient, cfg.Redactor())
+	}
 	if err != nil {
 		report(errOut, "Could not initialize series preview:", err)
 		return 1
@@ -479,6 +538,17 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 	if _, err := fmt.Fprintf(out, "Local-only admin chat: http://%s (press Ctrl+C to stop)\n", listener.Addr()); err != nil {
 		report(errOut, "Could not write chat address:", err)
 		return 1
+	}
+	if defaultSeries {
+		if err := state.EnableDefaultSeriesAdds(ctx, seriesEndpointRef); err != nil {
+			report(errOut, "Could not enable default series additions:", err)
+			return 1
+		}
+	} else if o.enableLiveSeries {
+		if err := state.EnableLiveSeriesTarget(ctx, o.liveSeriesTVDBID, seriesEndpointRef, time.Now()); err != nil {
+			report(errOut, "Could not enable live series rollout:", err)
+			return 1
+		}
 	}
 	shutdownResult := make(chan error, 1)
 	go func() {

@@ -784,23 +784,84 @@ Sonarr's current list. The lookup may send the title to external metadata
 providers. It reports incomplete or failed duplicate checks as unknown and
 never treats a missing ID match as proof of absence. Tests use synthetic
 services and a scripted model; real-provider behavior and real-model tool
-selection have not been verified. This is discovery only, not an approval or
-write.
+selection have not been verified. Lookup alone is discovery only, not an
+approval or write.
 
-The loopback UI also offers a read-only series-add planning preview. A user
-enters a selected TVDB ID and explicitly chooses a quality profile, destination
-ID, monitoring mode, and search choice. The server re-reads Sonarr settings,
-checks the current series list, and looks up the exact ID before returning the
-title, type, known seasons, and choices. Destination paths are hidden; users
-must verify the destination ID in Sonarr. This preview is not persisted,
-cannot authorize an add, and may become stale. Synthetic tests cover duplicate
-and incomplete data, stale settings, rejected direct write routes, and session
-revocation. Service contract, monitoring semantics, duplicate races, durable
-approval, recovery, and a separate live rollout remain open.
-The [upstream lookup controller](https://github.com/Sonarr/Sonarr/blob/develop/src/Sonarr.Api.V3/Series/SeriesLookupController.cs)
-and [series resource](https://github.com/Sonarr/Sonarr/blob/develop/src/Sonarr.Api.V3/Series/SeriesResource.cs)
-were consulted for the preview fields; these development-branch sources do not
-verify the installed Sonarr version or authorize a write.
+Eligible loopback chat now exposes a request-scoped `add_series` tool that
+prepares, but cannot dispatch, a live addition. The user confirms the displayed
+title and year once; the server uses the `Any` profile, accessible destination 1,
+regular-season and new-season monitoring, season folders, and missing-episode
+search. That search may start downloads. The server re-reads settings and the
+exact candidate before confirmation and claims dispatch durably. A process-local
+keyed digest binds the private draft without storing its destination path.
+Session-bound proposals and audit records remain after expiry or sign-out;
+sessions and the digest key do not survive restart. Test-only proposals cannot
+authorize a live add. The older exact-target flags remain supported. Terminal
+and family chat retain the read-only policy. Synthetic tests cover session
+isolation, concurrent confirmation, unknown responses, stale defaults,
+revocation, storage failures, and action isolation.
+
+Successive confirmed additions of different TVDB IDs are allowed after
+acceptance. Previously attempted IDs cannot be attempted again, and an
+in-flight or unknown series result blocks further dispatches. There is no CLI
+for reconciling unknown outcomes. The barrier does not guard other databases,
+direct Sonarr writes, other clients, or a restored older database, and external
+writers can race the duplicate check. Its endpoint fingerprint binds a URL, not
+a stable server identity. The shared recovery helper may be used only after all
+dispatching processes have stopped; it is not automatic and has no CLI.
+Independent security/privacy review, wider deployment, reliable identity and
+operator recovery remain open.
+
+**Sonarr 4.0.19.2979 source-contract review (not a live test):** The user
+reported this version. The upstream
+[release](https://github.com/Sonarr/Sonarr/releases/tag/v4.0.19.2979),
+[controller and validators](https://github.com/Sonarr/Sonarr/blob/v4.0.19.2979/src/Sonarr.Api.V3/Series/SeriesController.cs),
+[resource](https://github.com/Sonarr/Sonarr/blob/v4.0.19.2979/src/Sonarr.Api.V3/Series/SeriesResource.cs),
+and [UI payload builder](https://github.com/Sonarr/Sonarr/blob/v4.0.19.2979/frontend/src/Utilities/Series/getNewSeries.ts)
+show `POST /api/v3/series` accepts a JSON series resource. The POST validator
+requires a nonempty `title`, positive `tvdbId` not already listed, an existing
+`qualityProfileId`, and a valid `path` or configured `rootFolderPath`. Sonarr's
+UI starts with a looked-up series and sets `rootFolderPath`, `qualityProfileId`,
+`seriesType`, `seasonFolder`, `monitored`, `monitorNewItems`, `tags`, and
+`addOptions` containing `monitor`, `searchForMissingEpisodes`, and
+`searchForCutoffUnmetEpisodes`. The destination's private path would be resolved
+server-side, not supplied by the model or shown in the card. The source also
+performs further path and title-slug validation after metadata lookup.
+
+In the release's [monitoring logic](https://github.com/Sonarr/Sonarr/blob/v4.0.19.2979/src/NzbDrone.Core/Tv/EpisodeMonitoredService.cs),
+initial `all` excludes season-zero specials and `none` unmonitors episodes;
+`monitorNewItems` independently influences newly discovered seasons. Adding
+queues a [refresh](https://github.com/Sonarr/Sonarr/blob/v4.0.19.2979/src/NzbDrone.Core/Tv/SeriesAddedHandler.cs)
+that [attempts a disk scan](https://github.com/Sonarr/Sonarr/blob/v4.0.19.2979/src/NzbDrone.Core/Tv/RefreshSeriesService.cs).
+Search can trigger downloads. The duplicate validator performs a lookup before
+insertion, not proof of race-safe uniqueness. A created response includes the
+resource, but does not prove refresh, search, download, or import completed.
+The series preparation checks system status to establish whether the service
+claims the source-reviewed app name and version; this is not authenticated
+server identity or a dispatch authorization. The reviewed
+[status resource](https://github.com/Sonarr/Sonarr/blob/v4.0.19.2979/src/Sonarr.Api.V3/System/SystemResource.cs)
+contains no stable unique server ID; its instance name comes from
+[configuration](https://github.com/Sonarr/Sonarr/blob/v4.0.19.2979/src/Sonarr.Api.V3/System/SystemController.cs).
+The global database barrier therefore cannot identify or authenticate a server.
+For that version the preview also builds a server-only typed draft using the
+selected root path from Sonarr, without returning the path. The sender supports
+the confirmed missing-episode search choice and sends at most one application-level
+POST, and treats transport errors, unexpected statuses, malformed responses,
+or mismatched response fields as unknown. A matching 201 indicates acceptance,
+not completion. It is connected to the chat confirmation and storage claim;
+the model tool itself only prepares a confirmation.
+
+Opt-in tests ran the preview draft and private sender in separate ephemeral,
+pinned Sonarr 4.0.19.2979 containers, with temporary configuration and media
+storage and no configured indexers or download clients. Each contacted an
+external catalog using a public TVDB fixture, added one unmonitored series with
+both searches off, and read it back; the draft test observed a sequential
+duplicate return HTTP 400. Both containers were removed. These tests do not
+verify concurrent duplicates, real-service timeouts, recovery, or the user's
+actual installation and permissions. A separate disposable test exercises the
+live proposal, approval, durable claim, search-on-add dispatch and read-back
+without configured indexers or download clients.
+No series has been added to the user's Sonarr by these tests.
 
 The loopback UI places manually requested episode-refresh previews and
 their approve/reject/cancel/dispatch controls in the conversation. The user

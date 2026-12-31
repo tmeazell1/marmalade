@@ -10,7 +10,7 @@ Commands assume PowerShell in the repository root with your environment loaded
 | `go run .\cmd\marmalade check` | Are all six services reachable and authenticated? |
 | `go run .\cmd\marmalade audit` | One-off health and library report. Add `--json` for machines. |
 | `go run .\cmd\marmalade watch` | Monitor every 5 minutes; add `--notify` for phone alerts. |
-| `go run .\cmd\marmalade chat` / `serve` | Read-only chat in the terminal / at `http://127.0.0.1:8787` |
+| `go run .\cmd\marmalade chat` / `serve` | Read-only chat tools in the terminal / loopback web UI; separately gated live actions are optional |
 | `go run .\cmd\marmalade budget` | Model spending, pending reservations, and usage by model |
 | `go run .\cmd\marmalade eval` | Scripted evaluation (no network, no cost) |
 
@@ -45,15 +45,73 @@ the changing services provided a consistent snapshot. An unsupported outcome
 can include an HTTP 404, which may instead mean a requested item was missing.
 
 Series-catalog lookup can send the searched title through Sonarr to an external
-metadata provider. Its candidates do not add or request a series. A missing
-TVDB-ID match is not proof that no duplicate exists; failed or incomplete
-Sonarr checks are reported as unknown. The loopback UI can build a separate
-planning preview for an explicitly selected TVDB ID, quality profile,
-destination ID, monitoring mode, and search choice. It re-reads those settings
-and checks Sonarr's series list, but a missing TVDB match does not prove there
-is no duplicate. Destination paths are hidden; confirm the destination ID in
-Sonarr. This preview is not an approval, may become stale, and cannot add or
-request a series.
+metadata provider. A missing TVDB-ID match is not proof that no duplicate
+exists. The chat model can prepare a five-minute, session-bound confirmation,
+but cannot send an add itself. Confirmation rechecks Sonarr settings, the
+selected title and the hidden request, including the destination path.
+Proposal and audit records persist in the local state database beyond expiry
+or sign-out; they include the redacted preview, series ID, settings, and a
+session reference, but not the destination path or API key.
+
+### Experimental live series additions
+
+With your existing process environment configured, start the loopback UI:
+
+```powershell
+go run .\cmd\marmalade serve
+```
+
+Ask chat to add a series, verify the displayed title and year, and choose
+**Add series** or **Cancel**. The server requires exactly one `Any` quality
+profile and accessible destination ID 1; correct these in Sonarr if missing
+or ambiguous. It uses regular-season monitoring (excluding specials), monitors
+new seasons, uses season folders, and searches for missing episodes.
+**Search can start downloads.** Sonarr must report version 4.0.19.2979 at every check.
+An accepted response does not establish refresh, download or import completion.
+The add queues a refresh and disk scan; other Sonarr settings can still cause
+activity. Unknown outcomes require checking Sonarr manually; never retry
+automatically. The model can prepare, but cannot confirm, the live operation.
+
+The database permits successive confirmed additions for different TVDB IDs
+after an accepted outcome. A previously attempted target cannot be attempted
+again, and an in-flight or unknown series outcome blocks further dispatches.
+There is currently no CLI to reconcile unknown outcomes. These barriers cannot
+protect against direct Sonarr writes, other applications, other state databases,
+or restoring an older backup. External writers can race
+the final duplicate check. Do not delete or replace state to bypass this
+barrier; preserve it for review. The schema upgrade is append-only and older
+binaries refuse the upgraded database. If a dispatch is interrupted, stop all
+dispatching processes before any manual recovery; the recovery helper marks
+interrupted attempts unknown and never resends them. Recovery has no CLI.
+
+The target is bound to a fingerprint of the configured Sonarr URL, not a
+stable Sonarr instance identity. HTTPS must use certificate verification;
+plain HTTP is permitted only to a literal loopback IP without a proxy. The
+fingerprint is stored in the database and an operator might infer the URL from
+it. Protect the endpoint and database and check the actual server; replacing a
+server at the same endpoint is not detected. If the endpoint is ineligible,
+`serve` reports that live additions are unavailable; chat cannot prepare an add.
+Use `serve --disable-live-series-add` to disable new claims; this cannot recall
+a dispatch already claimed. The optional exact-target legacy rollout remains
+available with its original flags and no-search, one-attempt limits. The
+Jellyfin rollout and default series additions cannot be active together. Independent
+security/privacy review and broader deployment remain outstanding.
+
+For the opt-in Sonarr contract test, install Docker and pull the pinned image:
+
+```powershell
+docker pull lscr.io/linuxserver/sonarr@sha256:24acea2956a0ccb11f103877d9f4f8576600fb34bff34820ed749c2256dab89f
+$env:MARMALADE_SONARR_CONTRACT_TEST = "1"
+go test -p 1 .\internal\chat .\internal\clients\sonarr -run '^TestDisposableSonarrSeriesAdd' -count=1 -timeout=4m -v
+Remove-Item Env:\MARMALADE_SONARR_CONTRACT_TEST
+```
+
+These tests each start and remove a container, expose a random port only on
+loopback, and use temporary configuration and media storage. They check that
+no indexers or download clients are configured, but contact Sonarr's external
+metadata provider for a public TVDB fixture. They do not use or test the
+production Sonarr instance. An interrupted Docker process may require manual
+cleanup of a test container.
 
 The audit summary counts findings and incomplete check error reports, and
 lists services with observed HTTP retries or timeouts during that run. Error

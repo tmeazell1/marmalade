@@ -23,17 +23,21 @@ import (
 )
 
 type Web struct {
-	session    Session
-	host       string
-	token      string
-	page       *template.Template
-	auth       *auth
-	approvals  *store.Store
-	jellyfin   *jellyfin.Client
-	sonarr     *sonarr.Client
-	redact     func(string) string
-	family     *FamilyWeb
-	liveItemID string
+	session           Session
+	host              string
+	token             string
+	page              *template.Template
+	auth              *auth
+	approvals         *store.Store
+	jellyfin          *jellyfin.Client
+	sonarr            *sonarr.Client
+	seriesKey         string
+	redact            func(string) string
+	family            *FamilyWeb
+	liveItemID        string
+	liveSeriesTVDBID  int
+	seriesEndpointRef string
+	defaultSeriesAdds bool
 }
 
 // NewWebWithSeriesAddPreview attaches read-only series preparation before serving.
@@ -41,10 +45,54 @@ func NewWebWithSeriesAddPreview(web *Web, client *sonarr.Client, redact func(str
 	if web == nil || client == nil || redact == nil {
 		return nil, fmt.Errorf("series preview dependencies are required")
 	}
+	key, err := randomToken()
+	if err != nil {
+		return nil, fmt.Errorf("could not initialize series preview protection")
+	}
 	configured := *web
 	configured.sonarr = client
+	configured.seriesKey = key
 	configured.redact = redact
+	configured.liveSeriesTVDBID = 0
+	configured.seriesEndpointRef = ""
+	configured.defaultSeriesAdds = false
 	return &configured, nil
+}
+
+// NewWebWithDefaultSeriesAdds permits confirmed additions without a startup target.
+func NewWebWithDefaultSeriesAdds(web *Web, client *sonarr.Client, redact func(string) string) (*Web, error) {
+	if client == nil {
+		return nil, fmt.Errorf("Sonarr client is required")
+	}
+	ref, err := client.LiveSeriesEndpointReference()
+	if err != nil {
+		return nil, err
+	}
+	configured, err := NewWebWithSeriesAddPreview(web, client, redact)
+	if err != nil {
+		return nil, err
+	}
+	configured.seriesEndpointRef = ref
+	configured.defaultSeriesAdds = true
+	return configured, nil
+}
+
+// NewWebWithLiveSeriesTarget exposes only the explicitly authorized live target.
+func NewWebWithLiveSeriesTarget(web *Web, client *sonarr.Client, redact func(string) string, tvdbID int) (*Web, error) {
+	if tvdbID <= 0 || int64(tvdbID) > 2147483647 || client == nil {
+		return nil, fmt.Errorf("invalid live series target")
+	}
+	ref, err := client.LiveSeriesEndpointReference()
+	if err != nil {
+		return nil, err
+	}
+	configured, err := NewWebWithSeriesAddPreview(web, client, redact)
+	if err != nil {
+		return nil, err
+	}
+	configured.liveSeriesTVDBID = tvdbID
+	configured.seriesEndpointRef = ref
+	return configured, nil
 }
 
 var (
@@ -176,7 +224,8 @@ func (w *Web) ServeHTTP(out http.ResponseWriter, req *http.Request) {
 		w.auth.logout(req)
 		http.SetCookie(out, newCookie("", -1))
 		writeJSON(out, http.StatusOK, map[string]string{"status": "signed out"})
-	case "/api/series-add/options", "/api/series-add/preview":
+	case "/api/series-add/options", "/api/series-add/preview", "/api/series-add/propose", "/api/series-add/confirm", "/api/series-add/cancel",
+		"/api/series-add/live-propose", "/api/series-add/live-approve", "/api/series-add/live-cancel", "/api/series-add/live-dispatch", "/api/series-add/live-confirm-add":
 		w.handleSeriesAddPreview(out, req)
 	default:
 		if strings.HasPrefix(req.URL.Path, "/api/approval/") {
@@ -230,12 +279,47 @@ func (w *Web) handleChat(out http.ResponseWriter, req *http.Request) {
 		writeJSON(out, http.StatusBadRequest, map[string]string{"error": "message must be between 1 and 4096 bytes"})
 		return
 	}
-	answer, traces, err := w.session.AskWithTrace(req.Context(), tools.Admin, input.Message)
+	ctx := req.Context()
+	var pending *seriesProposalResult
+	if w.defaultSeriesAdds && w.approvals != nil && w.sonarr != nil && w.redact != nil && w.seriesKey != "" {
+		ctx = tools.WithSeriesAddRequest(ctx, func(ctx context.Context, tvdbID int) (tools.SeriesAddCandidate, error) {
+			if pending != nil {
+				return tools.SeriesAddCandidate{}, errors.New("only one series can be confirmed per message")
+			}
+			settings, err := w.defaultSeriesAddInput(ctx, tvdbID)
+			if err != nil {
+				return tools.SeriesAddCandidate{}, err
+			}
+			proposal, _, err := w.createSeriesProposal(req.WithContext(ctx), settings, true)
+			if err != nil {
+				return tools.SeriesAddCandidate{}, err
+			}
+			pending = &proposal
+			return tools.SeriesAddCandidate{Title: proposal.Preview.Title, Year: proposal.Preview.Year}, nil
+		})
+	}
+	answer, traces, err := w.session.AskWithTrace(ctx, tools.Admin, input.Message)
 	if err != nil {
-		writeJSON(out, http.StatusBadGateway, map[string]any{"error": err.Error(), "tools": traces, "answer": answer})
+		w.seriesAddReply(out, req, http.StatusBadGateway, map[string]any{"error": err.Error(), "tools": traces, "answer": answer})
 		return
 	}
-	writeJSON(out, http.StatusOK, map[string]any{"answer": answer, "tools": traces})
+	response := map[string]any{"answer": answer, "tools": traces}
+	if pending != nil {
+		response["answer"] = "I found a match. Please confirm below."
+		response["confirmation"] = map[string]any{
+			"proposal_id": pending.ProposalID, "title": pending.Preview.Title, "year": pending.Preview.Year,
+		}
+	}
+	err = w.auth.withValid(req, func(check func() (time.Time, bool)) error {
+		if _, valid := check(); !valid {
+			return errSessionInvalid
+		}
+		writeJSON(out, http.StatusOK, response)
+		return nil
+	})
+	if errors.Is(err, errSessionInvalid) {
+		writeJSON(out, http.StatusUnauthorized, map[string]string{"error": "sign in required"})
+	}
 }
 
 func (w *Web) exactEpisodePreview(ctx context.Context, itemID string) (approval.EpisodeRefreshPreview, string, string, error) {
@@ -365,6 +449,10 @@ func (w *Web) handleApproval(out http.ResponseWriter, req *http.Request) {
 			writeJSON(out, http.StatusNotFound, map[string]string{"error": "proposal not found"})
 			return
 		}
+		if proposal.Action != store.EpisodeMetadataRefreshAction {
+			writeJSON(out, http.StatusNotFound, map[string]string{"error": "proposal not found"})
+			return
+		}
 		if proposal.CreatorSessionRef != sessionRef {
 			writeJSON(out, http.StatusForbidden, map[string]string{"error": "proposal belongs to a different session"})
 			return
@@ -448,6 +536,10 @@ func (w *Web) handleApproval(out http.ResponseWriter, req *http.Request) {
 		}
 		proposal, err := w.approvals.GetProposal(req.Context(), input.ProposalID)
 		if err != nil {
+			writeJSON(out, http.StatusNotFound, map[string]string{"error": "proposal not found"})
+			return
+		}
+		if proposal.Action != store.EpisodeMetadataRefreshAction {
 			writeJSON(out, http.StatusNotFound, map[string]string{"error": "proposal not found"})
 			return
 		}
@@ -539,12 +631,9 @@ signin.onclick=login;password.onkeydown=e=>{if(e.key==="Enter")login()};password
 
 const webPage = `{{define "chat"}}<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Marmalade chat</title>{{template "style" .}}</head><body><h1>Marmalade</h1><p>Chat tools are read-only. Selected service data is sent to OpenAI; chat history is stored locally for a limited time. Series searches may reach external metadata providers through Sonarr. Episode refresh dispatch remains restricted.</p>
+<title>Marmalade chat</title>{{template "style" .}}</head><body><h1>Marmalade</h1><p>Ask questions or, when enabled, request a series addition. Additions require confirmation and may start downloads. Selected service data is sent to OpenAI; chat history is stored locally for a limited time. Series searches may reach external metadata providers through Sonarr. Episode refresh dispatch remains restricted.</p>
 <main id="messages" aria-live="polite"></main><textarea id="input" maxlength="4096" aria-label="Message"></textarea>
 <div><button id="send">Send</button><button id="clear">New conversation</button><button id="logout">Sign out</button></div>
-<section aria-label="Series add preview"><h2>Plan a series addition</h2>
-<p>First ask chat to find a series and its TVDB ID. This is a read-only planning preview; nothing can be added yet. Destination paths are hidden; check the destination ID in Sonarr.</p>
-<button id="seriesSetup">Choose preview settings</button><p id="seriesStatus" role="status"></p></section>
 <section aria-label="Episode refresh"><h2>Preview an episode refresh</h2>
 <label for="approvalItem">Jellyfin episode item ID</label><input id="approvalItem" maxlength="36" autocomplete="off">
 <div><button id="propose">Preview exact episode</button></div><p id="approvalStatus" role="status"></p></section>
@@ -552,22 +641,14 @@ const webPage = `{{define "chat"}}<!doctype html>
 const token={{.}},messages=document.getElementById("messages"),input=document.getElementById("input"),send=document.getElementById("send"),clear=document.getElementById("clear"),logout=document.getElementById("logout");
 function add(who,text){const p=document.createElement("div");p.className="entry";p.textContent=who+": "+text;messages.appendChild(p)}
 async function post(path,data){const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-Marmalade-Token":token},body:JSON.stringify(data)});if(r.status===401){location.reload();throw new Error("Sign in required")}const d=await r.json();if(!r.ok)throw Object.assign(new Error(d.error||"Request failed"),{tools:d.tools,answer:d.answer});return d}
-function showTools(tools){for(const t of tools||[])add("Tool",t.name+(t.source?" ("+t.source+")":"")+": "+t.status+" ("+t.duration_ms+" ms)")}
-send.onclick=async()=>{const text=input.value.trim();if(!text)return;input.value="";add("You",text);send.disabled=true;clear.disabled=true;try{const d=await post("/api/chat",{message:text});showTools(d.tools);add("Marmalade",d.answer)}catch(e){showTools(e.tools);if(e.answer)add("Marmalade",e.answer);add("Error",e.message)}finally{send.disabled=false;clear.disabled=false}};
+send.onclick=async()=>{const text=input.value.trim();if(!text)return;input.value="";add("You",text);send.disabled=true;clear.disabled=true;try{const d=await post("/api/chat",{message:text});add("Marmalade",d.answer);if(d.confirmation)seriesConfirmation(d.confirmation)}catch(e){if(e.answer)add("Marmalade",e.answer);add("Error",e.message)}finally{send.disabled=false;clear.disabled=false}};
 clear.onclick=async()=>{clear.disabled=true;send.disabled=true;try{await post("/api/reset",{});messages.replaceChildren()}catch(e){add("Error",e.message)}finally{clear.disabled=false;send.disabled=false}};
 logout.onclick=async()=>{try{await post("/api/logout",{});location.reload()}catch(e){add("Error",e.message)}};
-const seriesSetup=document.getElementById("seriesSetup"),seriesStatus=document.getElementById("seriesStatus");
-seriesSetup.onclick=async()=>{seriesSetup.disabled=true;seriesStatus.textContent="";try{const options=await post("/api/series-add/options",{});seriesSettingsCard(options);seriesStatus.textContent="Settings added to the conversation."}catch(e){seriesStatus.textContent=e.message}finally{seriesSetup.disabled=false}};
-function seriesSettingsCard(options){
-  const card=document.createElement("section"),title=document.createElement("strong"),status=document.createElement("p"),button=document.createElement("button");
-  card.className="entry";title.textContent="Series-add planning settings";status.setAttribute("role","status");card.append(title);
-  function field(label,element){const wrapper=document.createElement("p"),caption=document.createElement("label");caption.append(document.createTextNode(label+" "),element);wrapper.appendChild(caption);card.appendChild(wrapper)}
-  function select(label,choices){const element=document.createElement("select"),placeholder=document.createElement("option");placeholder.value="";placeholder.textContent="Choose...";element.appendChild(placeholder);for(const choice of choices){const option=document.createElement("option");option.value=String(choice.id);option.textContent=choice.label;element.appendChild(option)}field(label,element);return element}
-  const id=document.createElement("input");id.type="text";id.inputMode="numeric";id.maxLength=10;field("TVDB ID",id);
-  const profile=select("Quality profile",options.profiles),destination=select("Destination",options.destinations),monitor=select("Monitoring",[{id:"all",label:"All seasons"},{id:"none",label:"No seasons"}]);
-  const search=document.createElement("input");search.type="checkbox";field("Search for missing episodes after adding (may start downloads)",search);
-  button.textContent="Build planning preview";card.append(button,status);messages.appendChild(card);
-  button.onclick=async()=>{const text=id.value.trim(),tvdb=Number(text);if(!/^[1-9][0-9]*$/.test(text)||!Number.isSafeInteger(tvdb)||tvdb>2147483647||!profile.value||!destination.value||!monitor.value){status.textContent="Select a valid TVDB ID, profile, destination, and monitoring option.";return}button.disabled=true;status.textContent="";try{const d=await post("/api/series-add/preview",{tvdb_id:tvdb,profile_id:Number(profile.value),destination_id:Number(destination.value),monitor:monitor.value,search_missing:search.checked});const result=document.createElement("div");result.className="entry";result.textContent="Series-add planning preview (nothing added)\nSeries: "+d.title+" (TVDB "+d.tvdb_id+", "+(d.year||"year unknown")+")\nType: "+d.series_type+"\nKnown seasons: "+(d.known_seasons.length?d.known_seasons.join(", "):"none reported")+"\nQuality profile: "+d.profile.label+"\nDestination: "+d.destination.label+"\nMonitoring: "+d.monitor+"\nSearch for missing episodes: "+(d.search_missing?"yes":"no")+"\n\n"+d.notice;messages.appendChild(result);status.textContent="Planning preview added to the conversation."}catch(e){status.textContent=e.message}finally{button.disabled=false}}
+function seriesConfirmation(d){
+  const card=document.createElement("section"),question=document.createElement("p"),status=document.createElement("p"),confirm=document.createElement("button"),cancel=document.createElement("button");
+  card.className="entry";question.textContent="Add "+d.title+(d.year?" ("+d.year+")":"")+"? Searching for missing episodes may start downloads.";status.setAttribute("role","status");confirm.textContent="Add series";cancel.textContent="Cancel";card.append(question,confirm,cancel,status);messages.appendChild(card);
+  async function decide(action){confirm.disabled=true;cancel.disabled=true;status.textContent="Working...";try{const result=await post("/api/series-add/"+action,{proposal_id:d.proposal_id});status.textContent=result.status==="accepted"?"Sonarr accepted the addition; downloads and import are not yet confirmed.":result.status==="unknown"?"The outcome is unknown. Check Sonarr before trying again.":"Cancelled; nothing was added."}catch(e){status.textContent=action==="live-confirm-add"?"Could not confirm the outcome. Check Sonarr before trying again. "+e.message:e.message;if(action==="live-cancel"){confirm.disabled=false;cancel.disabled=false}}}
+  confirm.onclick=()=>decide("live-confirm-add");cancel.onclick=()=>decide("live-cancel");
 }
 const approvalItem=document.getElementById("approvalItem"),propose=document.getElementById("propose"),approvalStatus=document.getElementById("approvalStatus");
 function proposalCard(item,d){

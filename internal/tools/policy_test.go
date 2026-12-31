@@ -9,14 +9,18 @@ import (
 	"testing"
 )
 
-func TestShippedToolsAreReadTierWithClosedSchemas(t *testing.T) {
+func TestShippedToolsDeclareTiersAndClosedSchemas(t *testing.T) {
 	registry := testRegistry(t, func(http.ResponseWriter, *http.Request) {})
 	if len(registry.entries) == 0 {
 		t.Fatal("no tools registered")
 	}
 	for name, tool := range registry.entries {
-		if tool.tier != TierRead {
-			t.Errorf("%s declares tier %v; Phase 2 allows only read tools", name, tool.tier)
+		want := TierRead
+		if name == "add_series" {
+			want = TierApprove
+		}
+		if tool.tier != want {
+			t.Errorf("%s declares tier %v; expected %v", name, tool.tier, want)
 		}
 		var schema struct {
 			Type                 string `json:"type"`
@@ -26,6 +30,45 @@ func TestShippedToolsAreReadTierWithClosedSchemas(t *testing.T) {
 			schema.AdditionalProperties == nil || *schema.AdditionalProperties {
 			t.Errorf("%s must declare a closed object schema", name)
 		}
+	}
+}
+
+func TestSeriesAddCapabilityIsRequestScoped(t *testing.T) {
+	registry := testRegistry(t, func(http.ResponseWriter, *http.Request) {})
+	calls := 0
+	ctx := WithSeriesAddRequest(context.Background(), func(_ context.Context, id int) (SeriesAddCandidate, error) {
+		calls++
+		if id != 123 {
+			t.Fatal("wrong selection")
+		}
+		return SeriesAddCandidate{Title: "Example", Year: 2024}, nil
+	})
+	contains := func(defs []Definition) bool {
+		for _, def := range defs {
+			if def.Name == "add_series" {
+				return true
+			}
+		}
+		return false
+	}
+	if contains(registry.Definitions(Admin)) || contains(registry.DefinitionsForContext(context.Background(), Admin)) ||
+		contains(registry.DefinitionsForContext(ctx, Family)) || !contains(registry.DefinitionsForContext(ctx, Admin)) {
+		t.Fatal("series capability exposed to wrong role or context")
+	}
+	args := json.RawMessage(`{"tvdb_id":123}`)
+	if _, err := registry.Execute(context.Background(), Admin, "add_series", args); err == nil {
+		t.Fatal("capability-free call succeeded")
+	}
+	if _, err := registry.Execute(ctx, Family, "add_series", args); err == nil {
+		t.Fatal("family call succeeded")
+	}
+	raw, err := registry.Execute(ctx, Admin, "add_series", args)
+	if err != nil || calls != 1 || !strings.Contains(string(raw), "has not been added") {
+		t.Fatalf("preparation failed: %s %v", raw, err)
+	}
+	delete(registry.entries, "add_series")
+	if contains(registry.DefinitionsForContext(ctx, Admin)) {
+		t.Fatal("missing tool was exposed")
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 
 const (
 	EpisodeMetadataRefreshAction = "jellyfin_episode_metadata_refresh"
+	SonarrSeriesAddAction        = "sonarr_series_add"
 	SupportedJellyfinVersion     = "10.10.7"
 	PreviewJellyfinVersion       = "10.11.11"
 )
