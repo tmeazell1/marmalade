@@ -62,6 +62,7 @@ type ApprovalAuditEvent struct {
 	TargetRef       string
 	Outcome         string
 	OccurredAt      time.Time
+	Requester       string
 }
 
 // migrations are append-only. Version 1 is the Phase 1 schema (idempotent so it
@@ -201,6 +202,10 @@ var migrations = []dbmigrate.Step{
 			endpoint_ref TEXT NOT NULL,
 			enabled INTEGER NOT NULL CHECK(enabled IN (0, 1))
 		)`,
+	},
+	{
+		// Set only on a series-add dispatch claim; self-declared, not authenticated.
+		`ALTER TABLE approval_audit ADD COLUMN requester TEXT NOT NULL DEFAULT ''`,
 	},
 }
 
@@ -367,7 +372,7 @@ func (s *Store) GetProposal(ctx context.Context, id string) (ApprovalProposal, e
 // proposal. It is read-only; database administrators remain outside this API.
 func (s *Store) ApprovalAuditEvents(ctx context.Context, id string) ([]ApprovalAuditEvent, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id, proposal_id, attempt_id,
-		event_type, from_state, to_state, actor_session_ref, target_ref, outcome, occurred_at
+		event_type, from_state, to_state, actor_session_ref, target_ref, outcome, occurred_at, requester
 		FROM approval_audit WHERE proposal_id = ? ORDER BY id`, id)
 	if err != nil {
 		return nil, fmt.Errorf("could not read approval audit: %w", err)
@@ -380,7 +385,7 @@ func (s *Store) ApprovalAuditEvents(ctx context.Context, id string) ([]ApprovalA
 		var occurredAt int64
 		if err := rows.Scan(&event.ID, &event.ProposalID, &event.AttemptID,
 			&event.EventType, &fromState, &toState, &event.ActorSessionRef,
-			&event.TargetRef, &event.Outcome, &occurredAt); err != nil {
+			&event.TargetRef, &event.Outcome, &occurredAt, &event.Requester); err != nil {
 			return nil, fmt.Errorf("could not read approval audit event: %w", err)
 		}
 		event.FromState = approval.State(fromState)
@@ -862,16 +867,11 @@ func (s *Store) ClaimDispatch(ctx context.Context, id, attemptID,
 
 // ClaimSeriesAdd atomically consumes the one-attempt series rollout.
 func (s *Store) ClaimSeriesAdd(ctx context.Context, id, attemptID, actorSessionRef, endpointRef string,
-	evidence approval.Evidence, authorize func() (time.Time, bool)) error {
+	evidence approval.Evidence, authorize func() (time.Time, bool), requester string) error {
 	if !validSeriesEndpointReference(endpointRef) {
 		return fmt.Errorf("invalid series-add endpoint reference")
 	}
-	return s.claimSeriesAddBound(ctx, id, attemptID, actorSessionRef, endpointRef, evidence, authorize)
-}
-
-func (s *Store) claimSeriesAddBound(ctx context.Context, id, attemptID, actorSessionRef, endpointRef string,
-	evidence approval.Evidence, authorize func() (time.Time, bool)) error {
-	return s.claimSeriesAddMode(ctx, id, attemptID, actorSessionRef, endpointRef, evidence, authorize, false, 0)
+	return s.claimSeriesAddMode(ctx, id, attemptID, actorSessionRef, endpointRef, evidence, authorize, false, 0, requester)
 }
 
 // SeriesAddAuditWatermark identifies events recorded before a fresh Sonarr check.
@@ -885,16 +885,17 @@ func (s *Store) SeriesAddAuditWatermark(ctx context.Context) (int64, error) {
 
 // ClaimDefaultSeriesAdd allows successive targets while retaining durable attempt barriers.
 func (s *Store) ClaimDefaultSeriesAdd(ctx context.Context, id, attemptID, actorSessionRef, endpointRef string,
-	evidence approval.Evidence, authorize func() (time.Time, bool), auditBeforeCheck int64) error {
+	evidence approval.Evidence, authorize func() (time.Time, bool), auditBeforeCheck int64, requester string) error {
 	if !validSeriesEndpointReference(endpointRef) || auditBeforeCheck < 0 {
 		return fmt.Errorf("invalid series-add endpoint reference")
 	}
-	return s.claimSeriesAddMode(ctx, id, attemptID, actorSessionRef, endpointRef, evidence, authorize, true, auditBeforeCheck)
+	return s.claimSeriesAddMode(ctx, id, attemptID, actorSessionRef, endpointRef, evidence, authorize, true, auditBeforeCheck, requester)
 }
 
 func (s *Store) claimSeriesAddMode(ctx context.Context, id, attemptID, actorSessionRef, endpointRef string,
-	evidence approval.Evidence, authorize func() (time.Time, bool), general bool, auditBeforeCheck int64) error {
-	if !boundedApprovalRef(attemptID) || !boundedApprovalRef(actorSessionRef) || authorize == nil {
+	evidence approval.Evidence, authorize func() (time.Time, bool), general bool, auditBeforeCheck int64, requester string) error {
+	if !boundedApprovalRef(attemptID) || !boundedApprovalRef(actorSessionRef) || authorize == nil ||
+		(requester != "" && !boundedApprovalRef(requester)) {
 		return fmt.Errorf("invalid series-add claim")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -935,16 +936,16 @@ func (s *Store) claimSeriesAddMode(ctx context.Context, id, attemptID, actorSess
 			return fmt.Errorf("series additions are disabled or bound to another endpoint")
 		}
 		var previous int
-		// A same-target acceptance must predate the fresh Sonarr check, not merely this claim.
+		// A settled same-target attempt must predate the fresh Sonarr check, not merely this claim.
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM approval_attempts a
 			JOIN approval_proposals p ON p.id = a.proposal_id
 			WHERE p.action = ? AND (a.state IN (?, ?) OR (p.target_ref = ? AND
-				(a.state != ? OR NOT EXISTS (
+				(a.state NOT IN (?, ?, ?) OR NOT EXISTS (
 					SELECT 1 FROM approval_audit e WHERE e.attempt_id = a.id
-					AND e.to_state = ? AND e.id <= ?
+					AND e.to_state = a.state AND e.id <= ?
 				))))`,
 			SonarrSeriesAddLiveAction, string(approval.Dispatching), string(approval.Unknown),
-			target, string(approval.Accepted), string(approval.Accepted), auditBeforeCheck).Scan(&previous); err != nil {
+			target, string(approval.Accepted), string(approval.Verified), string(approval.Failed), auditBeforeCheck).Scan(&previous); err != nil {
 			return fmt.Errorf("could not check previous series-add attempts: %w", err)
 		}
 		if previous != 0 {
@@ -1007,9 +1008,9 @@ func (s *Store) claimSeriesAddMode(ctx context.Context, id, attemptID, actorSess
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO approval_audit
-		(proposal_id, attempt_id, event_type, from_state, to_state, actor_session_ref, target_ref, outcome, occurred_at)
-		VALUES (?, ?, 'dispatch_claim', ?, ?, ?, ?, 'dispatch_claimed', ?)`,
-		id, attemptID, string(approval.Approved), string(approval.Dispatching), actorSessionRef, target, now.UnixMilli()); err != nil {
+		(proposal_id, attempt_id, event_type, from_state, to_state, actor_session_ref, target_ref, outcome, occurred_at, requester)
+		VALUES (?, ?, 'dispatch_claim', ?, ?, ?, ?, 'dispatch_claimed', ?, ?)`,
+		id, attemptID, string(approval.Approved), string(approval.Dispatching), actorSessionRef, target, now.UnixMilli(), requester); err != nil {
 		return fmt.Errorf("could not save series-add claim audit: %w", err)
 	}
 	finalNow, valid := authorize()

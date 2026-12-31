@@ -29,6 +29,16 @@ rely on your Windows profile permissions). Never place these files in the reposi
 | `budget.sqlite` | One row per model request: random request ID, UTC month, model, reserved or settled estimate, provider-reported token counts, settlement source, timestamps | Kept indefinitely: it is the spending record |
 | `state.sqlite` (+ `-wal`, `-shm`) | Open and resolved findings (titles, details), watch runs (run ID, status, error summaries), stall-detection samples, saved chat questions, answers and tool summaries | Resolved findings and runs 30 days, samples 7 days, chat `MARMALADE_HISTORY_DAYS` (default 30; `0` saves nothing and deletes saved history) |
 
+When `ULTRA_API_URL` is set, Marmalade sends its token to that endpoint on your
+server and receives the storage quota figures; nothing about media or users is
+sent to it. If you ask about available space, those figures are sent to the
+model as a tool result.
+
+When `MARMALADE_HOUSEHOLD_NAMES` is set, the chosen name is stored as an
+`added-by-<name>` label in the approval audit in `state.sqlite` (kept
+indefinitely) and sent to Sonarr as a series tag. The name list is not part of
+model prompts, though a later Sonarr read could expose a tag label.
+
 Findings and chat history can contain media titles and paths. Configured
 secrets are redacted before saving; other private text is not detected.
 If a history save or retention cleanup fails, the chat reports an error even

@@ -11,7 +11,7 @@ func TestValidTransitions(t *testing.T) {
 		Approved:    {Dispatching, Cancelled, Expired},
 		Dispatching: {Accepted, Failed, Unknown},
 		Accepted:    {Verified},
-		Unknown:     {Verified},
+		Unknown:     {Verified, Failed},
 	}
 	for from, targets := range cases {
 		for _, to := range targets {
@@ -35,7 +35,7 @@ func TestTransitionsRejectBypassesAndRetries(t *testing.T) {
 		{Dispatching, Verified},
 		{Accepted, Dispatching},
 		{Unknown, Dispatching},
-		{Unknown, Failed},
+		{Unknown, Accepted},
 		{Rejected, Approved},
 		{Cancelled, Approved},
 		{Expired, Approved},
@@ -68,6 +68,7 @@ func TestSensitiveTransitionsRequireEvidence(t *testing.T) {
 		{"accepted unverified", Dispatching, Accepted, Evidence{}, ErrUnverifiedOutcome},
 		{"failed without rejection proof", Dispatching, Failed, Evidence{}, ErrUnverifiedOutcome},
 		{"unknown without ambiguity", Dispatching, Unknown, Evidence{}, ErrUnverifiedOutcome},
+		{"unknown closed without review", Unknown, Failed, Evidence{DefiniteRejection: true}, ErrUnverifiedOutcome},
 		{"verified without signal", Accepted, Verified, Evidence{}, ErrMissingVerification},
 	}
 	for _, tc := range cases {

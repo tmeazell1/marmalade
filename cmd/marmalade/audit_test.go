@@ -55,7 +55,7 @@ func TestAuditAndWatchOnce(t *testing.T) {
 	}
 	t.Setenv("QBITORRENT_USER", "fake-user")
 	t.Setenv("QBITORRENT_PASSWORD", "fake-password")
-	for _, name := range []string{"OPENAI_API_KEY", "NTFY_TOPIC", "OPENAI_MONTHLY_BUDGET_USD", "MARMALADE_WEB_PASSWORD", "MARMALADE_WATCH_INTERVAL", "MARMALADE_HISTORY_DAYS"} {
+	for _, name := range []string{"OPENAI_API_KEY", "NTFY_TOPIC", "OPENAI_MONTHLY_BUDGET_USD", "MARMALADE_WEB_PASSWORD", "MARMALADE_WATCH_INTERVAL", "MARMALADE_HISTORY_DAYS", "ULTRA_API_URL", "ULTRA_API_TOKEN"} {
 		t.Setenv(name, "")
 	}
 

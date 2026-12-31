@@ -120,6 +120,7 @@ func Run(ctx context.Context, s Scenario, model agent.Model) (Result, error) {
 	registry, err := tools.New(config.Config{
 		Sonarr: service("sonarr"), Radarr: service("radarr"), Prowlarr: service("prowlarr"),
 		Jellyfin: service("jellyfin"), SABnzbd: service("sabnzbd"), QBittorrent: service("qbittorrent"),
+		Ultra: service("ultra"),
 	}, client)
 	if err != nil {
 		return result, err

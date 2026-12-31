@@ -16,6 +16,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/tmeazell1/marmalade/internal/addgate"
 	"github.com/tmeazell1/marmalade/internal/approval"
 	"github.com/tmeazell1/marmalade/internal/clients/sonarr"
 	"github.com/tmeazell1/marmalade/internal/store"
@@ -397,6 +398,9 @@ func (w *Web) createSeriesProposal(req *http.Request, input seriesAddInput, live
 		if !draft.ValidForInitialAdd() {
 			return fail(http.StatusUnprocessableEntity, "series settings are not supported for a live add")
 		}
+		if err := w.checkSeriesStorage(req.Context(), draft); err != nil {
+			return seriesProposalResult{}, http.StatusConflict, err
+		}
 		preview = liveSeriesPreview(preview)
 	}
 	digest, err := w.seriesAddDigest(draft)
@@ -456,6 +460,7 @@ func (w *Web) handleSeriesAddDecision(out http.ResponseWriter, req *http.Request
 	}
 	var input struct {
 		ProposalID string `json:"proposal_id"`
+		Requester  string `json:"requester"`
 	}
 	if !decodeBody(out, req, &input) {
 		return
@@ -477,6 +482,19 @@ func (w *Web) handleSeriesAddDecision(out http.ResponseWriter, req *http.Request
 	}
 	if err != nil {
 		w.seriesAddReply(out, req, http.StatusServiceUnavailable, map[string]string{"error": "series proposal storage unavailable"})
+		return
+	}
+	// Validate before changing state so a missing choice can simply be retried.
+	requesterTag := ""
+	sends := req.URL.Path == "/api/series-add/live-dispatch" || req.URL.Path == "/api/series-add/live-confirm-add"
+	if sends && w.household.Configured() {
+		var known bool
+		if requesterTag, known = w.household.TagLabel(input.Requester); !known {
+			w.seriesAddReply(out, req, http.StatusBadRequest, map[string]string{"error": "Choose who is asking before adding.", "code": "requester_required"})
+			return
+		}
+	} else if input.Requester != "" {
+		w.seriesAddReply(out, req, http.StatusBadRequest, map[string]string{"error": "invalid series proposal"})
 		return
 	}
 	to, outcome := approval.Cancelled, "cancelled"
@@ -536,7 +554,7 @@ func (w *Web) handleSeriesAddDecision(out http.ResponseWriter, req *http.Request
 		evidence = approval.Evidence{AdminSessionValid: true, ExactPreview: true}
 	}
 	if req.URL.Path == "/api/series-add/live-dispatch" {
-		w.dispatchLiveSeriesAdd(out, req, proposal, sessionRef, endpointRef, draft, auditBeforeCheck)
+		w.dispatchLiveSeriesAdd(out, req, proposal, sessionRef, endpointRef, draft, auditBeforeCheck, requesterTag)
 		return
 	}
 	err = w.auth.withValid(req, func(check func() (time.Time, bool)) error {
@@ -557,12 +575,46 @@ func (w *Web) handleSeriesAddDecision(out http.ResponseWriter, req *http.Request
 	} else if err != nil {
 		writeJSON(out, http.StatusConflict, map[string]string{"error": "series proposal could not be changed"})
 	} else if req.URL.Path == "/api/series-add/live-confirm-add" {
-		w.dispatchLiveSeriesAdd(out, req, proposal, sessionRef, endpointRef, draft, auditBeforeCheck)
+		w.dispatchLiveSeriesAdd(out, req, proposal, sessionRef, endpointRef, draft, auditBeforeCheck, requesterTag)
 	}
 }
 
+func (w *Web) checkSeriesStorage(ctx context.Context, draft *sonarr.SeriesAddRequest) error {
+	if w.quota != nil {
+		return addgate.CheckQuota(ctx, w.quota, w.minFreePercent)
+	}
+	return addgate.CheckStorage(ctx, w.sonarr, draft.RootFolderPath, w.minFreePercent)
+}
+
 func (w *Web) dispatchLiveSeriesAdd(out http.ResponseWriter, req *http.Request, proposal store.ApprovalProposal,
-	sessionRef, endpointRef string, draft *sonarr.SeriesAddRequest, auditBeforeCheck int64) {
+	sessionRef, endpointRef string, draft *sonarr.SeriesAddRequest, auditBeforeCheck int64, requesterTag string) {
+	notAdded := func(message string) {
+		w.seriesAddReply(out, req, http.StatusConflict, map[string]string{"error": message, "code": "not_added"})
+	}
+	// Both checks precede the durable claim so a failure cannot leave a blocking attempt.
+	if err := w.checkSeriesStorage(req.Context(), draft); err != nil {
+		notAdded(err.Error())
+		return
+	}
+	tagged := *draft
+	if requesterTag != "" {
+		err := w.auth.withValid(req, func(check func() (time.Time, bool)) error {
+			if _, valid := check(); !valid {
+				return errSessionInvalid
+			}
+			return nil
+		})
+		if err != nil {
+			writeJSON(out, http.StatusUnauthorized, map[string]string{"error": "sign in required"})
+			return
+		}
+		tagID, err := w.sonarr.EnsureTag(req.Context(), requesterTag)
+		if err != nil {
+			notAdded("Could not tag the series for the person asking, so nothing was added. Ask to add it again.")
+			return
+		}
+		tagged.Tags = []int{tagID}
+	}
 	attemptID, err := randomToken()
 	if err != nil {
 		w.seriesAddReply(out, req, http.StatusInternalServerError, map[string]string{"error": "could not prepare dispatch"})
@@ -578,19 +630,19 @@ func (w *Web) dispatchLiveSeriesAdd(out http.ResponseWriter, req *http.Request, 
 			return errSessionInvalid
 		}
 		if w.defaultSeriesAdds {
-			return w.approvals.ClaimDefaultSeriesAdd(req.Context(), proposal.ID, attemptID, sessionRef, endpointRef, evidence, check, auditBeforeCheck)
+			return w.approvals.ClaimDefaultSeriesAdd(req.Context(), proposal.ID, attemptID, sessionRef, endpointRef, evidence, check, auditBeforeCheck, requesterTag)
 		}
-		return w.approvals.ClaimSeriesAdd(req.Context(), proposal.ID, attemptID, sessionRef, endpointRef, evidence, check)
+		return w.approvals.ClaimSeriesAdd(req.Context(), proposal.ID, attemptID, sessionRef, endpointRef, evidence, check, requesterTag)
 	})
 	if errors.Is(err, errSessionInvalid) || errors.Is(err, store.ErrApprovalSessionExpired) {
 		writeJSON(out, http.StatusUnauthorized, map[string]string{"error": "sign in required"})
 		return
 	}
 	if err != nil {
-		w.seriesAddReply(out, req, http.StatusConflict, map[string]string{"error": "series dispatch was not authorized, was already attempted, or another dispatch needs review"})
+		w.seriesAddReply(out, req, http.StatusConflict, map[string]string{"error": "series dispatch was not authorized, was already attempted, or another dispatch needs review. If this keeps happening, ask the owner to run: marmalade additions"})
 		return
 	}
-	_, sendErr := w.sonarr.AddSeries(req.Context(), *draft)
+	_, sendErr := w.sonarr.AddSeries(req.Context(), tagged)
 	state, outcome := approval.Accepted, "accepted"
 	resultEvidence := approval.Evidence{VerifiedAcceptance: true}
 	if sendErr != nil {

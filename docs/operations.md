@@ -76,14 +76,24 @@ After an accepted outcome, a previously added series can be added again with
 a new confirmation if a fresh Sonarr check shows it is absent. An in-flight
 or unknown series outcome still blocks further dispatches, including retries.
 Concurrent attempts that finish after the Sonarr check also block a stale retry.
-There is currently no CLI to reconcile unknown outcomes. These barriers cannot
-protect against direct Sonarr writes, other applications, other state databases,
-or restoring an older backup. External writers can race
+To clear an unknown or interrupted addition, check Sonarr's Activity page, then
+review it with the same state database and `SONARR_URL`:
+
+```powershell
+go run .\cmd\marmalade additions            # show stuck additions; changes nothing
+go run .\cmd\marmalade additions --confirm  # record the review and unblock
+```
+
+The command only reads Sonarr and never resends. It records the addition as
+verified if Sonarr lists the series now, otherwise as failed, after which you
+can ask chat to add it again. An attempt less than two minutes old cannot be
+reviewed because it may still be in flight.
+
+These barriers cannot protect against direct Sonarr writes, other applications,
+other state databases, or restoring an older backup. External writers can race
 the final duplicate check. Do not delete or replace state to bypass this
 barrier; preserve it for review. The schema upgrade is append-only and older
-binaries refuse the upgraded database. If a dispatch is interrupted, stop all
-dispatching processes before any manual recovery; the recovery helper marks
-interrupted attempts unknown and never resends them. Recovery has no CLI.
+binaries refuse the upgraded database.
 
 The target is bound to a fingerprint of the configured Sonarr URL, not a
 stable Sonarr instance identity. HTTPS must use certificate verification;
@@ -97,6 +107,48 @@ a dispatch already claimed. The optional exact-target legacy rollout remains
 available with its original flags and no-search, one-attempt limits. The
 Jellyfin rollout and default series additions cannot be active together. Independent
 security/privacy review and broader deployment remain outstanding.
+
+#### Free-space gate
+
+Before preparing an addition, and again when you confirm it, Marmalade reads
+Sonarr's disk space for the destination and refuses when less than 3% is free
+(`MARMALADE_MIN_FREE_PERCENT` changes the threshold). It also refuses when the
+destination's drive cannot be read. Sonarr lists a drive only if it already
+holds a series or is an ordinary fixed disk, so an empty library in a container
+can be refused: check that the drive appears under Sonarr **System → Status →
+Disk Space**. If only a parent volume such as `/` is listed, its numbers are
+used and may not describe the media drive. The gate is a floor, not a
+reservation; a search can queue more than the remaining space. On a shared
+host, Sonarr may report the whole disk instead of your account quota. This has
+not been checked on Ultra.cc.
+
+#### Ultra.cc account quota
+
+On a shared host, Sonarr reports the server's disks, not your allowance.
+To gate on your allowance, install Ultra's unofficial
+[Storage/Traffic API](https://docs.ultra.cc/unofficial-ssh-utilities/storagetraffic-api-endpoint)
+script over SSH and set `ULTRA_API_URL`
+(`https://username.hostname.usbx.me/ultra-api`) and `ULTRA_API_TOKEN`. The
+quota then replaces Sonarr's disk reading, and an unreadable quota refuses the
+addition. `serve` prints the free percentage, or the error, at startup.
+
+You can also ask the chat "how much space is available?". It reads the same
+quota and reports the free amount, percentage, and whether additions are blocked.
+Without these settings it says the account allowance is unknown.
+
+The script exposes an HTTPS endpoint on the public internet, protected by that
+token; it returns storage and traffic figures only. Treat the token as a secret.
+It allows two quota requests a minute, so Marmalade reuses a reading for up to
+60 seconds. Uninstall the script if you stop using it.
+
+#### Who's asking
+
+Set `MARMALADE_HOUSEHOLD_NAMES` (for example `Alex,Mary Jo`; at most 20) to
+require a name on the confirmation card. The series is tagged
+`added-by-<name>` in Sonarr, creating the tag if needed, and the same label is
+stored in the local approval audit. The choice is self-declared, not a login:
+anyone using the chat can pick any name. Without names, nothing is tagged. A
+tag may remain unused if a later step refuses the add.
 
 For the opt-in Sonarr contract test, install Docker and pull the pinned image:
 

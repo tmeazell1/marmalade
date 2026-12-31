@@ -51,7 +51,7 @@ func TelemetryName(name string) string {
 	case "get_service_health", "get_download_queue", "get_failed_downloads",
 		"get_missing_media", "get_disk_status", "compare_library_item",
 		"get_indexer_status", "get_series_episodes", "get_jellyfin_episodes",
-		"search_titles", "lookup_series_candidates", "get_season_episodes", "check_family_title", "add_series":
+		"search_titles", "lookup_series_candidates", "get_season_episodes", "check_family_title", "add_series", "get_storage_space":
 		return name
 	default:
 		return "other"

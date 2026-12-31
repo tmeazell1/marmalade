@@ -685,10 +685,10 @@ func TestLiveSeriesRolloutBindsTargetAndEndpoint(t *testing.T) {
 		approval.Evidence{AdminSessionValid: true, ExactPreview: true}, now, testClaimTime(now)); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ClaimSeriesAdd(ctx, proposal.ID, "wrong", "owner", other, seriesClaimEvidence(), testClaimTime(now)); err == nil {
+	if err := s.ClaimSeriesAdd(ctx, proposal.ID, "wrong", "owner", other, seriesClaimEvidence(), testClaimTime(now), ""); err == nil {
 		t.Fatal("a different endpoint claimed the rollout")
 	}
-	if err := s.ClaimSeriesAdd(ctx, proposal.ID, "attempt", "owner", endpoint, seriesClaimEvidence(), testClaimTime(now)); err != nil {
+	if err := s.ClaimSeriesAdd(ctx, proposal.ID, "attempt", "owner", endpoint, seriesClaimEvidence(), testClaimTime(now), ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.EnableLiveSeriesTarget(ctx, 123, endpoint, now); err == nil {
@@ -698,7 +698,7 @@ func TestLiveSeriesRolloutBindsTargetAndEndpoint(t *testing.T) {
 
 func (s *Store) claimSeriesAdd(ctx context.Context, id, attemptID, actor string,
 	evidence approval.Evidence, authorize func() (time.Time, bool)) error {
-	return s.claimSeriesAddBound(ctx, id, attemptID, actor, "", evidence, authorize)
+	return s.claimSeriesAddMode(ctx, id, attemptID, actor, "", evidence, authorize, false, 0, "")
 }
 
 func TestSeriesAddClaimRejectsTestConfirmationAndMissingGates(t *testing.T) {

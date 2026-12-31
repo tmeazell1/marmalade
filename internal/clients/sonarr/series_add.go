@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -52,7 +53,8 @@ func (request SeriesAddRequest) ValidForInitialAdd() bool {
 		(request.MonitorNewItems == "all" || request.MonitorNewItems == "none") &&
 		(request.AddOptions.Monitor == "all" || request.AddOptions.Monitor == "none") &&
 		request.Monitored == (request.AddOptions.Monitor == "all") &&
-		request.Tags != nil && len(request.Tags) == 0 &&
+		// At most the single requester tag.
+		request.Tags != nil && (len(request.Tags) == 0 || (len(request.Tags) == 1 && request.Tags[0] > 0)) &&
 		(!request.AddOptions.SearchForMissingEpisodes || request.AddOptions.Monitor == "all") &&
 		!request.AddOptions.SearchForCutoffUnmetEpisodes
 }
@@ -81,6 +83,7 @@ func (c *Client) AddSeries(ctx context.Context, request SeriesAddRequest) (int, 
 		SeasonFolder     *bool   `json:"seasonFolder"`
 		Monitored        *bool   `json:"monitored"`
 		MonitorNewItems  *string `json:"monitorNewItems"`
+		Tags             []int   `json:"tags"`
 	}
 	if !uniqueSeriesAddResponseFields(response) || api.DecodeJSON(response, &created) != nil ||
 		created.ID == nil || *created.ID <= 0 ||
@@ -91,7 +94,8 @@ func (c *Client) AddSeries(ctx context.Context, request SeriesAddRequest) (int, 
 		created.SeriesType == nil || *created.SeriesType != request.SeriesType ||
 		created.SeasonFolder == nil || *created.SeasonFolder != request.SeasonFolder ||
 		created.Monitored == nil || *created.Monitored != request.Monitored ||
-		created.MonitorNewItems == nil || *created.MonitorNewItems != request.MonitorNewItems {
+		created.MonitorNewItems == nil || *created.MonitorNewItems != request.MonitorNewItems ||
+		(len(request.Tags) != 0 && !slices.Equal(created.Tags, request.Tags)) {
 		return 0, errSeriesAddOutcomeUnknown
 	}
 	return *created.ID, nil

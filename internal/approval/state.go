@@ -46,6 +46,7 @@ type Evidence struct {
 	DefiniteRejection      bool
 	AmbiguousResponse      bool
 	AuthoritativeVerified  bool
+	OwnerReviewed          bool
 }
 
 // ValidateEvidence applies evidence required by sensitive state transitions.
@@ -101,6 +102,9 @@ func ValidateEvidence(from, to State, evidence Evidence) error {
 		if to == Verified && !evidence.AuthoritativeVerified {
 			return ErrMissingVerification
 		}
+		if to == Failed && !evidence.OwnerReviewed {
+			return ErrUnverifiedOutcome
+		}
 	}
 	return nil
 }
@@ -124,8 +128,13 @@ func ValidateTransition(from, to State) error {
 		case Accepted, Failed, Unknown:
 			return nil
 		}
-	case Accepted, Unknown:
+	case Accepted:
 		if to == Verified {
+			return nil
+		}
+	case Unknown:
+		// Failed is reachable only after the owner checks the service.
+		if to == Verified || to == Failed {
 			return nil
 		}
 	}

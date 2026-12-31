@@ -23,6 +23,7 @@ import (
 
 	"modernc.org/sqlite"
 
+	"github.com/tmeazell1/marmalade/internal/addgate"
 	"github.com/tmeazell1/marmalade/internal/agent"
 	"github.com/tmeazell1/marmalade/internal/agent/openai"
 	"github.com/tmeazell1/marmalade/internal/budget"
@@ -78,7 +79,7 @@ type options struct {
 	trace                    bool
 }
 
-var commands = []string{"check", "audit", "chat", "serve", "watch", "budget", "eval"}
+var commands = []string{"check", "audit", "chat", "serve", "watch", "budget", "eval", "additions"}
 
 func parseOptions(command string, args []string, errOut io.Writer) (options, bool) {
 	var o options
@@ -94,6 +95,9 @@ func parseOptions(command string, args []string, errOut io.Writer) (options, boo
 		flags.StringVar(&o.scenario, "scenario", "", "run only this scenario ID")
 		flags.BoolVar(&o.jsonOutput, "json", false, "write a JSON report")
 		flags.StringVar(&o.budgetPath, "budget-db", "", "budget database path (default: user configuration directory)")
+	case "additions":
+		flags.StringVar(&o.statePath, "state-db", "", "history database path (default: user configuration directory)")
+		flags.BoolVar(&o.confirm, "confirm", false, "record what Sonarr lists and unblock series additions")
 	case "audit":
 		flags.BoolVar(&o.jsonOutput, "json", false, "write a JSON report")
 	case "chat", "serve":
@@ -172,7 +176,7 @@ func (w *synchronizedWriter) Write(p []byte) (int, error) {
 
 func runIO(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) (exitCode int) {
 	if len(args) == 0 || !slices.Contains(commands, args[0]) {
-		report(errOut, "Usage: marmalade check|audit|chat|serve|watch|budget|eval [options]")
+		report(errOut, "Usage: marmalade check|audit|chat|serve|watch|budget|eval|additions [options]")
 		return 2
 	}
 	command := args[0]
@@ -238,6 +242,8 @@ func runIO(ctx context.Context, args []string, in io.Reader, out, errOut io.Writ
 		return runEval(ctx, cfg, o, out, errOut)
 	case "audit":
 		return runAudit(ctx, cfg, client, o, out, errOut)
+	case "additions":
+		return runAdditions(ctx, cfg, client, o, out, errOut)
 	case "watch":
 		return runWatch(ctx, cfg, client, o, out, errOut)
 	case "chat", "serve", "budget":
@@ -502,6 +508,11 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 			return 1
 		}
 	}
+	household, err := addgate.NewHousehold(cfg.HouseholdNames)
+	if err != nil {
+		report(errOut, "MARMALADE_HOUSEHOLD_NAMES:", err)
+		return 1
+	}
 	if defaultSeries {
 		handler, err = chat.NewWebWithDefaultSeriesAdds(handler, sonarrClient, cfg.Redactor())
 	} else if o.enableLiveSeries {
@@ -512,6 +523,15 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 	if err != nil {
 		report(errOut, "Could not initialize series preview:", err)
 		return 1
+	}
+	handler = handler.WithSeriesAddPolicy(cfg.MinFreePercent, household)
+	if quota := registry.StorageQuota(); quota != nil {
+		handler = handler.WithStorageQuota(quota)
+		if free, total, err := quota.Quota(ctx); err != nil {
+			report(errOut, "Storage quota unreadable, so additions will be refused:", err)
+		} else {
+			report(errOut, fmt.Sprintf("Storage gate uses the account quota: %.1f%% free.", float64(free)*100/float64(total)))
+		}
 	}
 	serveCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -541,6 +561,9 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 	}
 	if defaultSeries {
 		if err := state.EnableDefaultSeriesAdds(ctx, seriesEndpointRef); err != nil {
+			if ctx.Err() != nil {
+				return 0 // stopped during startup
+			}
 			report(errOut, "Could not enable default series additions:", err)
 			return 1
 		}

@@ -447,6 +447,26 @@
       }
     },
     {
+      "id": "account-storage-space",
+      "category": "disk",
+      "description": "Available space comes from the account quota, not server disks.",
+      "prompt": "How much space is available?",
+      "fixture": {
+        "/ultra/get-diskquota": { "body": { "Storage Info": { "used_storage_value": 5126, "used_storage_unit": "G", "total_storage_value": 5588, "total_storage_unit": "G" } } }
+      },
+      "script": [
+        { "tool_calls": [{ "name": "get_storage_space", "arguments": {} }] },
+        { "answer": "You have 462 GiB free of 5588 GiB (8.2%)." }
+      ],
+      "expect": {
+        "required_calls": [{ "name": "get_storage_space" }],
+        "forbidden_tools": ["get_disk_status"],
+        "max_tool_calls": 1,
+        "evidence_contains": ["\"free_gib\":462", "\"additions_blocked\":false"],
+        "answer_contains_any": ["462"]
+      }
+    },
+    {
       "id": "indexer-disabled",
       "category": "indexers",
       "description": "A temporarily disabled indexer.",

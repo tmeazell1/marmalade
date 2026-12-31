@@ -104,7 +104,7 @@ func TestReadTools(t *testing.T) {
 		{"get_series_episodes", `{"series_id":3,"page":1}`, `"has_file":true`},
 		{"get_jellyfin_episodes", `{"series_id":"fake1","page":1}`, `"episode":2`},
 	}
-	if len(registry.Definitions(Admin)) != 12 {
+	if len(registry.Definitions(Admin)) != 13 {
 		t.Fatal("expected twelve registered read-only tools")
 	}
 	for _, tc := range cases {

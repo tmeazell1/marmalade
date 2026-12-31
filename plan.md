@@ -376,8 +376,8 @@ are optional future integrations, not required household interfaces.
 | --- | --- | --- |
 | **2** | **Agent quality, reliability & observability** | Establish measurable read-only quality; improve scripted and opt-in live evals; measure actual model usage alongside estimates; add privacy-safe metrics, logs, traces and a dashboard; harden and test the authorization boundary. No media-service writes. |
 | **3** | **Safe actions & approvals** | Complete and verify one narrowly scoped episode refresh through the existing local interface; build reusable preview, confirmation, audit, and recovery safeguards. Test first on synthetic/disposable services. |
-| **4** | **One household chat** | Safely make the same chat available to the household and add reviewed series/movie/episode request and metadata-refresh actions alongside read-only questions. Seerr is optional. |
-| **5** | **Deployment & IaC** | Cross-compiled release binaries (GoReleaser), systemd user service or on-box process, or small VPS via Docker; Terraform/Ansible; secrets handling; automated releases via GitHub Actions |
+| **4** | **One household chat** | Series addition in the loopback chat (done, one confirmation) plus its remaining safeguards: storage gate, requester tagging, usage research, and reusable add-media seams for a later Radarr adapter. Episode requests, metadata-refresh scopes, and movies follow. Seerr is optional. |
+| **5** | **Ultra-hosted household beta** | Run Marmalade on the user's Ultra.cc slot behind HTTPS with individual logins, per-user conversations, requester attribution, backups, a kill switch, and a staged family rollout. Pet-project scale: proportionate safeguards, not enterprise operations. Terraform/Ansible/VPS only if the Ultra slot proves unsuitable. |
 | **6** | **Agent extensibility** | Optional MCP server/client integration (Go MCP SDK) to expose or consume tools; additional models behind a provider interface; retrieval over operational history only if a real use case emerges |
 | **7** | **Evals & chaos** | Fault-injection scenarios against the mock stack (stalled torrent, failed import, wrong series ID, disk full, malicious string in a log); score diagnosis accuracy, safety violations, latency, cost per model (Python harness is reasonable here) |
 | **8** | **Portfolio polish** | Demo mode with fake data, 2–3 min demo video, architecture diagrams, changelog/releases, README with measured results |
@@ -746,7 +746,7 @@ first live trial is being prepared; do not claim a later live action is ready
 until its own gates and rollout decision are satisfied. Deleting media remains
 forbidden under the current policy and is not included in this action sequence.
 
-**Household deployment and safeguards**
+**Household deployment and safeguards** *(the hosting, login and sharing work below moves to Phase 5; this list is kept as the checklist it must satisfy)*
 
 - [ ] Choose private-network, trusted proxy, or other deployment; define TLS,
   host/origin/CSRF checks, session cookies, authentication, rate limiting,
@@ -767,6 +767,163 @@ forbidden under the current policy and is not included in this action sequence.
   duplicate/unknown writes using synthetic data and disposable services.
   Include mobile accessibility, a race-detector run on a host with a
   CGO-compatible compiler, and an independent privacy/security review.
+
+**Status (2026-12-30):** series addition works end to end in the loopback chat.
+The user asks to add a series, the model looks up candidates and prepares a
+request, and a single in-chat confirmation sends one Sonarr add using the fixed
+household defaults (see below). A real addition has been verified on the user's
+Sonarr (4.0.19.2979). The remaining Phase 4 work below hardens that path and
+prepares reusable pieces; shared household access and hosting move to Phase 5.
+This is a family pet project, so each safeguard should be proportionate:
+simple, honest, fail-closed where a mistake could fill the disk or duplicate a
+write, and no heavier than the risk warrants.
+
+**Remaining Phase 4 items for series addition**
+
+*4.A Storage gate (required before the household beta)*
+
+The user asked for a check of available server capacity before each addition
+and a hard block when free space is under 3%. "Memory" is read here as **disk
+storage**: Sonarr reports no RAM, and the concern is the downloaded library
+filling the account. If a RAM or process-memory check was also intended, treat
+it as a separate Phase 5 operations item.
+
+- [x] Read free and total space for the **destination volume** before preparing
+  and again immediately before the durable dispatch claim, never after the claim.
+  (`GET /api/v3/diskspace`, longest path prefix; no match or an ambiguous match
+  blocks.) Disposable-test finding on 4.0.19.2979: an empty library in a
+  container reports **no disks**, so the gate blocks until the drive is listed
+  (a series lives there, or it is an ordinary fixed disk). A listed parent such
+  as `/` is used if the media mount itself is filtered out.
+- [x] Block when `free / total < 3%` (`MARMALADE_MIN_FREE_PERCENT`; exactly 3%
+  passes). Missing, malformed, zero-total or unmatched readings block, with a
+  plain reason, no paths and no chat override. No confirmation card is created.
+  Staleness cannot be detected: the response carries no timestamp.
+- [x] State the limits honestly (operations runbook): a floor, not a
+  reservation. Optional absolute minimum and queue-size blocking: not built.
+- [x] **Verified on the Ultra slot:** Sonarr does not report the account quota
+  (it lists the container disk and the shared server disk). The account is about
+  5588 GiB with 8% free. When `ULTRA_API_URL`/`ULTRA_API_TOKEN` are set, the
+  gate reads the quota from Ultra's Storage/Traffic API script instead (fail
+  closed, 60-second cache for its two-per-minute limit).
+- [ ] Owner: install that script and confirm the percentage `serve` prints
+  matches `quota -s`. Phase 5 hosting may read `quota -s` directly instead.
+- [x] Tests: below/at/above threshold, rounding, missing or malformed fields,
+  duplicate or unmatched mounts, free space dropping between proposal and
+  confirmation, quota parsing and failures, and no write on blocked paths.
+
+*4.B Requester attribution and Sonarr tags*
+
+Goal: every series Marmalade adds is tagged in Sonarr with the family member
+who asked, and the same fact is recorded in Marmalade's own audit store. Phase
+4 has no household logins, so Phase 5 later derives the name from the signed-in
+account.
+
+- [x] **Feasibility, verified on the pinned disposable Sonarr:** tags are
+  created with `POST /api/v3/tag` and a series accepts one tag ID on add. Order:
+  resolve or create the tag, re-verify, claim, then send the one add. A tag
+  failure blocks the add without creating an attempt; an orphan tag is harmless.
+- [x] Label `added-by-<slug>` from `MARMALADE_HOUSEHOLD_NAMES`. Without names
+  configured there is no picker and no tag.
+- [x] **Phase 4 identity (before real logins):** "Who's asking?" on the
+  confirmation card, validated by the server and written to the dispatch-claim
+  audit row and the Sonarr tag (bound at confirmation, not in the proposal
+  digest). This is **self-declared and unauthenticated** attribution, not access
+  control. Phase 5 replaces it with the authenticated user.
+- [x] Marmalade's SQLite audit is the authoritative record; the Sonarr tag is a
+  visible mirror. Existing series stay **unattributed**; no bulk retagging.
+- [x] Tests: allowlist enforcement, tag created once and reused, slug
+  collisions, tag-create failure, add with tag against disposable Sonarr,
+  replay, and no model-controlled requester.
+
+*4.C Per-person usage reporting and limits (research, then a later build)*
+
+Idea: show each person's share of storage and, eventually, require someone near
+a limit to free space before adding more.
+
+**Finding: partly possible with the current stack.**
+
+- Sonarr's `GET /api/v3/series` returns each series' `tags` and
+  `statistics.sizeOnDisk` (bytes of episode files Sonarr tracks). Summing
+  `sizeOnDisk` over series tagged `added-by-<name>` gives each requester's
+  **library size**, with no new Sonarr writes. Radarr's movie list can provide
+  the equivalent for movies later.
+- It is an approximation. It does not include incomplete downloads, seeding
+  copies, partial or orphaned files, or non-Sonarr data in the account.
+  Hard links make file sizes overstate unique disk use. Shows added before
+  tagging, by anyone else, or directly in Sonarr are unattributed. Two people
+  wanting the same series are attributed only to whoever added it; a tag can be
+  edited in Sonarr; and a removed show silently reduces its owner's usage.
+- Percent of what? Define it before building: (a) share of the tagged library,
+  (b) share of the account quota (needs the quota from 4.A), or (c) use against a
+  per-person allowance. "Sister uses 80%" is only meaningful against (b) or (c).
+- Enforcement is a **policy** question, not just a calculation. A hard block
+  needs a documented limit, a reporting tool, and a way to explain the next step.
+  Because chat deletion is forbidden under the current policy, the first version
+  should be **read-only** (a Tier 1 `get_requester_usage` tool and a clear
+  message such as "you are near your limit; ask the owner or delete shows in
+  Sonarr/Jellyfin"). Chat-based deletion would be its own Tier 3 action with
+  irreversible file-loss risks and its own gates; do not infer it from this plan.
+- [ ] Decisions to make later: usage definition, per-person or shared limit,
+  warn versus block, whether the owner is exempt, and how to treat unattributed
+  and shared series. Build only after tagging has run long enough to produce
+  meaningful data.
+- [ ] Tests when built: usage totals with missing statistics, unattributed
+  series, duplicate tags, tag rename, quota unavailable, privacy (a person sees
+  their own usage; an aggregate view for the owner is a separate decision).
+
+*4.D Reusable add-media interfaces (Radarr later, lower priority)*
+
+The family mostly uses series, so Radarr movie addition is **not** scheduled
+yet. Do build the Sonarr work so a later adapter is mostly configuration and
+contract review, not a rewrite.
+
+**Status: partial.** Shared today: the storage gate and household/tag labels
+(`internal/addgate`) and the disk-space and tag calls (`arr.Client`, which
+Radarr's client embeds). The adapter pipeline, per-service scopes and adapter
+contract suite are **deferred until the Radarr adapter starts**, so the seams
+are shaped by a second real service rather than guessed.
+
+- [ ] Introduce a small service-neutral add pipeline with these seams:
+  `Lookup` (candidate search with stable external IDs), `Resolve` (exact
+  candidate and duplicate check), `Defaults` (fixed household settings and
+  explicit errors when unavailable), `Preview` (server-only typed draft and a
+  redacted card), and `Dispatch` (the single send plus conservative outcome
+  classification). Sonarr series is the first adapter; Radarr movie is the second.
+- [ ] Make the safeguards **reusable gates**, not Sonarr-specific code:
+  storage gate (4.A), requester attribution (4.B), proposal expiry, session
+  ownership, duplicate/in-flight/unknown barriers, kill switch, audit, and rate
+  limits. A gate returns allow, block with a safe reason, or unknown; unknown
+  blocks writes.
+- [ ] Keep the model-facing tools small and typed: separate `add_series` and a
+  future `add_movie` with closed schemas, backed by the same engine. Do not
+  expose one generic "add anything" tool.
+- [ ] Parameterize naming and scope. The current action name
+  (`sonarr_series_add_live_v1`), attempt scope (`sonarr:series-add:global`),
+  default-enable table and endpoint binding are Sonarr-specific; released
+  migrations are append-only, so add per-service scopes with new migration
+  steps and keep old names working. Barriers must be **per service**, so a movie
+  attempt never blocks series and vice versa.
+- [ ] A later Radarr adapter must be separately source-reviewed and
+  disposable-tested for the user's Radarr version (movie lookup by TMDB ID,
+  quality profile, root folder, minimum availability, monitoring, search on
+  add, tags, duplicate behavior, and response shape). Nothing here is
+  assumed from Sonarr. Radarr exposes `diskspace`, `rootfolder` and tags
+  similarly, but verify before relying on it.
+- [ ] Tests: a contract-style suite that every adapter must pass (no write
+  before confirmation, session ownership, stale preview, concurrent confirm,
+  unknown never retried, gates block), run for Sonarr now and Radarr later.
+
+*Existing items now partially met by series addition*
+
+The "Add a series through Sonarr" gate above is implemented and live-verified
+for the loopback chat, with fixed defaults (Any profile, destination 1, regular
+seasons, monitor new seasons, season folders, search for missing episodes).
+Still open: confirming the quota reading on the real slot, independent
+review, and the shared household deployment. Unknown outcomes are now
+reviewed with `marmalade additions [--confirm]`. The
+episode-refresh gates, movie addition and existing-series episode requests
+remain separate.
 
 **Current implementation, not the target:** `serve` does not attach the
 separate family prototype. That prototype currently has distinct family
@@ -804,14 +961,15 @@ revocation, storage failures, and action isolation.
 Successive confirmed additions are allowed after acceptance, including the
 same series after a fresh Sonarr check finds it absent. An in-flight or unknown
 series result blocks further dispatches; a same-target attempt accepted after
-the fresh check also blocks that stale confirmation. There is no CLI
-for reconciling unknown outcomes. The barrier does not guard other databases,
+the fresh check also blocks that stale confirmation. Unknown and interrupted
+attempts are cleared only by the owner with `marmalade additions --confirm`,
+which reads Sonarr, records the outcome, and never resends. The barrier does
+not guard other databases,
 direct Sonarr writes, other clients, or a restored older database, and external
 writers can race the duplicate check. Its endpoint fingerprint binds a URL, not
-a stable server identity. The shared recovery helper may be used only after all
-dispatching processes have stopped; it is not automatic and has no CLI.
-Independent security/privacy review, wider deployment, reliable identity and
-operator recovery remain open.
+a stable server identity. Recovery is not automatic.
+Independent security/privacy review, wider deployment, and reliable identity
+remain open.
 
 **Sonarr 4.0.19.2979 source-contract review (not a live test):** The user
 reported this version. The upstream
@@ -887,6 +1045,212 @@ not needed for Marmalade's planned chat-based requests. Its
 must be independently reviewed before use; they have not been verified on the
 household's installation.
 
+### Phase 5 — Ultra-hosted household beta
+
+**Goal:** let the family use the Marmalade chat from their phones and laptops
+by running it on the owner's Ultra.cc slot, starting with series requests. This
+is a pet project for a small trusted household. The bar is a careful, honest
+beta: individual logins, isolated conversations, clear failure messages,
+backups, a kill switch, and a staged rollout, without enterprise operations,
+high availability, or public sign-up.
+
+**Non-goals:** open registration, public internet marketing, exposing the
+existing admin/metrics/health listeners, chat-based deletion, Radarr movie
+addition (until its own adapter is reviewed), multi-host deployment, and
+treating Ultra's shared infrastructure as a hardened environment.
+
+**Entry conditions from Phase 4:** the storage gate (4.A) and requester
+tagging (4.B) are implemented or explicitly deferred by the owner with the
+risk written down. The add-media seams (4.D) are not required to start, but new
+Phase 5 code must not add more Sonarr-only coupling.
+
+#### 5.1 Verify what the Ultra slot allows (do before writing deployment code)
+
+Documented facts to build on, from Ultra's
+[generic software guide](https://docs.ultra.cc/unofficial-application-installers/generic-software-installation):
+custom software is allowed within the Terms of Service and Fair Usage Policy;
+it cannot need root, `sudo` or Docker, and cannot place files outside the home
+directory; it must use a port from the slot's **assigned range**; a user-level
+systemd service lives in `~/.config/systemd/user` and is managed with
+`systemctl --user`; HTTPS can be provided by an Nginx snippet in
+`~/.apps/nginx/proxy.d/` that proxies a `/baseurl/` to `127.0.0.1:PORT`; custom
+applications are **not officially supported**. The
+[FAQ](https://docs.ultra.cc/getting-started/faq) states that infrastructure is
+shared, resource and IO use is monitored, and apps may be stopped or limited.
+Its disk tools are `quota -s` and `app-stats show -s disk`.
+
+Checklist (record results in the runbook; nothing here is assumed):
+
+- [ ] SSH works; `uname -m` confirms the target architecture; a statically linked
+  Linux Go binary runs. Marmalade uses a pure-Go SQLite driver, so a
+  `CGO_ENABLED=0` cross-build from Windows should work; confirm by running the
+  tests and `marmalade check` on the slot.
+- [ ] Assigned port range (`assigned-ports-command`) and which port Marmalade
+  will use. Do not use a port outside the range.
+- [ ] A `systemctl --user` service starts at login or boot, restarts on failure,
+  and **survives SSH logout and slot restart**. Whether the slot honors
+  user lingering is unverified; if not, find the supported alternative
+  (for example the application-monitor/cron approach in Ultra's docs) before
+  relying on it.
+- [ ] The Nginx proxy path is reachable over HTTPS, and whether it is publicly
+  reachable **without any Ultra-level login**. Assume it is public until shown
+  otherwise.
+- [ ] Marmalade can reach Sonarr on the same slot (likely
+  `http://127.0.0.1:<sonarr-port>`, which the current literal-loopback endpoint
+  rule accepts), other required media services, and the OpenAI API (outbound
+  HTTPS), within resource limits.
+- [ ] Memory and CPU footprint of the Marmalade process under idle and a chat
+  turn, against the slot's limits, and `quota -s` versus Sonarr `diskspace`
+  (see 4.A).
+- [ ] Whether other slot users can connect to a `127.0.0.1` port on the shared
+  host. If they can, a loopback bind is not private; rely on login, rate
+  limits and unguessable secrets, and ask Ultra support if needed.
+- [ ] Optional: whether a private-network option (for example a userspace VPN)
+  is permitted and practical for every family device.
+
+#### 5.2 Access model options (choose and record)
+
+| Option | Family experience | Main risks and notes |
+| --- | --- | --- |
+| **A. HTTPS URL behind Marmalade logins** (recommended start) | Bookmark and sign in on any device | Publicly reachable login page; needs per-account rate limits, strong passwords, secure cookies, and no secrets in pages or logs. Uses Ultra's Nginx. |
+| **B. Option A plus an Nginx basic-auth layer** | A second prompt, usually saved by the browser | Cheap second barrier before the app; adds friction; manage the htpasswd file in the slot. |
+| **C. Private network only** | Install and join a VPN on each device | Smallest exposure but highest family friction; feasibility on a shared slot is unverified. |
+| **D. Move to a small VPS or home server** | Same as A or C | Only if the slot fails 5.1; then add Docker/IaC (Terraform/Ansible) as a later task. |
+
+Default plan: **A**, with **B** if the owner wants a second layer. Revisit if
+the slot shows other users can reach loopback ports or the proxy path cannot be
+protected adequately.
+
+#### 5.3 Application changes needed to run behind the proxy
+
+The current server is intentionally loopback-only. Facts from the code today:
+it listens only on `127.0.0.1`, requires a loopback remote address, an exact
+`Host`, and an `Origin` of `http://<that host>`; cookies are `HttpOnly` and
+`SameSite=Strict` but not `Secure`; serving is at `/` with absolute
+`/api/...` paths; passwords are unsalted SHA-256 hashes held in memory with a
+**global** five-failure lockout; and a single shared agent session serves every
+signed-in browser. Those are not acceptable for the household beta.
+
+- [ ] **Public origin and proxy trust.** Configure one exact public HTTPS origin.
+  Check `Host`/`Origin`/CSRF against it, and trust forwarded headers only from
+  the local proxy. Add `Secure` cookies (and `__Host-` if served from `/`), HSTS
+  at the proxy, and keep the strict CSP. Support a base path (for example
+  `/marmalade/`) or a dedicated path rewrite so absolute asset and API paths
+  work. Note that apps on the same Ultra hostname share an **origin**; scope
+  cookies to the base path and treat other same-origin apps as trusted only if
+  the owner controls them.
+- [ ] **Individual logins.** Replace the single password with named household
+  accounts: salted, slow password hashing (argon2id or bcrypt) in SQLite,
+  owner-managed commands to add, reset, disable and list users, minimum length,
+  server-side sessions that can be revoked, session expiry, and logout everywhere.
+  Do not reuse Jellyfin credentials as authorization. Prefer a simple invite flow
+  (the owner generates a one-time password shown once) over self-service.
+- [ ] **Rate limiting.** Per-account and per-IP limits with delays, replacing the
+  global lockout that would let a stranger lock the family out. Remember the
+  client IP is the proxy's unless forwarded headers are trusted correctly.
+- [ ] **Per-user conversations.** Create an isolated agent session and history per
+  account (reuse the useful session map, limits and tests from the family
+  prototype rather than building a separate family product). Prove two users
+  chatting at once never see each other's context, answers, proposals, or
+  history. Add "clear my history" and a retention decision for owner access.
+- [ ] **Requester from the session.** The authenticated account name replaces the
+  Phase 4 "Who's asking?" choice and drives the Sonarr tag and audit record. A
+  user cannot request on another's behalf.
+- [ ] **Spend and abuse limits.** Keep the monthly OpenAI budget, add a per-user
+  daily message cap and a global concurrent-turn cap, clear budget-exhausted and
+  provider-outage messages, and an alert before the monthly limit is hit.
+- [ ] **Kill switch and read-only mode.** A documented, tested owner action that
+  stops new additions immediately without a redeploy (the existing
+  `--disable-live-series-add` plus a faster runtime or file-based switch), and
+  a mode where the chat answers questions but never adds.
+- [ ] **Messages for people, not engineers.** Rewrite family-facing errors for
+  storage gate blocks, series already in Sonarr, unknown outcomes ("check Sonarr
+  or ask the owner; do not try again"), budget, and outages. Keep paths, IDs and
+  keys out.
+- [ ] **Mobile-friendly chat** on current iOS Safari and Android Chrome, readable
+  confirmation card, large tap targets, and accessible labels.
+
+#### 5.4 Packaging, deployment and state migration
+
+- [ ] Build `GOOS=linux GOARCH=<slot arch> CGO_ENABLED=0` binaries in CI (GitHub
+  Actions, optionally GoReleaser) with a checksum; deploy by copying a versioned
+  directory and switching a `current` symlink so rollback is one command.
+- [ ] Store secrets in a mode-600 environment file in the slot home, read by the
+  systemd unit; never in the repository, logs, shell history, or chat. The
+  repository `.env.example` lists variable names only.
+- [ ] systemd user unit with restart-on-failure, bounded logs and log rotation
+  (output to a file path as in Ultra's example), and no verbose request or
+  prompt logging.
+- [ ] **State migration.** The default series-add gate binds a fingerprint of the
+  configured Sonarr endpoint. Moving from the PC (`http://…` to the PC-visible
+  Sonarr URL) to the slot's loopback URL will change it, and the existing store
+  intentionally refuses a different endpoint. Do **not** edit the database by
+  hand. Options: start a fresh `state.sqlite` on the slot (losing local attempt
+  history; acceptable if the PC database has no in-flight or unknown series
+  attempts, which should be checked first), or implement a reviewed, explicit
+  "rebind endpoint" operator command. Carry the `budget.sqlite` ledger across so
+  the spending record continues, copied with both databases quiesced. Run one
+  Marmalade instance per Sonarr and per database; stop the PC instance before
+  starting the slot instance.
+- [ ] **Backups.** Scheduled SQLite-safe backups (online backup or
+  `VACUUM INTO`, including WAL state) of `state.sqlite` and `budget.sqlite` with
+  retention, plus a documented, practiced restore. Backups contain history and
+  audit data and must be protected like the databases.
+- [ ] **Upgrades and rollback.** Append-only migrations only; back up before an
+  upgrade; older binaries refuse newer databases, so rollback means restoring the
+  backup with the old binary.
+- [ ] Optional: reuse `watch` and ntfy on the slot for "Marmalade is down" and
+  low-disk alerts. Run one watcher per state database.
+
+#### 5.5 Staged beta rollout and test plan
+
+1. **Read-only, owner only.** Deploy with live additions disabled. Check login,
+   questions, restart, and logs on the slot.
+2. **Owner adds.** Enable additions. Add one real series, confirm its tag and
+   audit record, then exercise the storage gate by temporarily raising the
+   threshold (never by filling the disk).
+3. **One family member.** Invite the sister. Watch the first sessions, spending,
+   messages she finds confusing, and the real storage picture.
+4. **Household.** Add the remaining members after a stable week.
+
+Tests and drills before step 3 (synthetic or disposable data unless noted):
+
+- [ ] Concurrent chats from two accounts, cross-user access attempts by ID and
+  direct API calls, privilege-escalation attempts, stolen-cookie and revoked or
+  expired session behavior, prompt injection in titles, and deletion of a
+  user's history.
+- [ ] Failure injection: Sonarr down, Sonarr slow, OpenAI error or budget
+  exhausted, database locked or full, process restart with a pending proposal,
+  and an unknown outcome followed by a duplicate request. Confirm messages are
+  understandable and no write is retried.
+- [ ] Backup and restore drill, kill-switch drill, upgrade-and-rollback drill.
+- [ ] Browser checks on real phones; HTTPS, cookies, CSP, and header review at
+  the public URL.
+- [ ] `govulncheck` and a dependency review; run `go test -race` in CI or on a
+  CGO-capable host (the Windows desktop lacks a C compiler; a manual run of the
+  full suite in a `golang:1.26` Linux container passed with no races reported);
+  and a focused security/privacy review of the public login, the proxy trust,
+  and the same-origin risk from 5.3.
+
+#### 5.6 Operating the beta
+
+- [ ] A one-page owner runbook: start, stop, update, back up, restore, rotate
+  secrets, reset a family password, revoke sessions, disable additions, and
+  reconcile an unknown add (check Sonarr first; use the reviewed
+  `marmalade additions --confirm` command, never edit the database).
+- [ ] A short family guide: how to sign in, how to ask for a show, what the
+  confirmation means, what "unknown" or "storage low" means, and who to tell.
+- [ ] Review monthly: OpenAI spend, storage, failed or unknown additions, and
+  whether the per-person usage report (4.C) is worth turning into a limit.
+
+**Phase 5 exit:** the owner and at least one family member have used the
+Ultra-hosted chat over HTTPS for a stable period; logins, per-user isolation,
+requester tagging, the storage gate, backups with a tested restore, the kill
+switch, and the failure drills pass; the known risks (shared hosting, public
+login, same-origin apps, self-declared names if any remain, and Sonarr
+attribution limits) are written down and accepted; and the operator runbook is
+complete enough to recover without the chat.
+
 ## 8. Safety model (design now, enforce in Go)
 
 | Tier | Examples | Policy |
@@ -941,7 +1305,10 @@ Portfolio checklist: private repo → history/secret review → public; mock-sta
 ## 12. Open questions / decisions to make
 
 1. Does the Ultra.cc external URL accept API-key calls from your PC, or do we need a tunnel/on-box deployment? (Answered by §4.6.)
-2. Does Ultra.cc allow long-running custom processes on your plan? (Check their docs/support.)
+2. Does Ultra.cc allow long-running custom processes on your plan? (Ultra's docs
+   permit user-level custom apps and systemd user services; whether yours
+   restarts reliably, honors resource limits, and survives logout is checked in
+   Phase 5.1.)
 3. If desired, is optional Jellyseerr/Seerr installed or available as an app?
 4. Which household members need the chat, and on what devices (phones, TVs, laptops)?
 5. Which OpenAI model do you want to start evaluating? Configure it by name rather than hard-coding it, and verify availability when implementing.
@@ -950,14 +1317,32 @@ Portfolio checklist: private repo → history/secret review → public; mock-sta
    tradeoffs before deployment.
 7. Which quality profiles, destinations, monitoring defaults, and search
    behavior should be shown for each requested series, movie, or episode?
+   (Series defaults are decided: Any profile, destination 1, regular seasons,
+   monitor new seasons, season folders, search on add. Movies are undecided.)
+8. Storage gate: is 3% of the destination volume right, and should Marmalade use
+   Sonarr's `diskspace` or the Ultra account quota (`quota -s`)? Should it also
+   enforce an absolute minimum such as free GB?
+9. Which household names go on the requester allowlist, and what tag label
+   format is acceptable in Sonarr?
+10. Per-person usage: measure share of library, share of quota, or a per-person
+    allowance? Warn only, or block? Is the owner exempt? Deletion by chat stays
+    out of scope unless separately approved.
+11. Phase 5 access: HTTPS login only, plus an Nginx basic-auth layer, or private
+    network? Individual logins for everyone, including children?
+12. Should "memory" also mean RAM or process limits on the Ultra slot? This plan
+    assumes storage; RAM is a Phase 5 operations check.
 
 ## 13. Immediate next steps
 
-1. Finish the Phase 3 refresh safety gaps and the 10.11.11 disposable tests;
-   preserve the existing one-target authorization and keep live dispatch
-   blocked until its gates pass.
-2. Design the unified chat confirmation flow and action cards for Sonarr
-   series, Radarr movies, existing-series episode requests, and later metadata
-   refresh scopes. Implement and test each against synthetic services first.
-3. Choose and review household authentication and private-network deployment;
-   adapt the existing prototype without enabling remote access prematurely.
+1. **Phase 4.A:** the 3% gate is built and can read the Ultra account quota;
+   install the quota API script and confirm the startup percentage.
+2. **Phase 4.B:** done; set `MARMALADE_HOUSEHOLD_NAMES` to turn it on.
+3. **Phase 4.D:** shared gates and calls are in place; finish the adapter
+   pipeline when Radarr starts. Do not build Radarr yet.
+4. **Phase 5.1:** run the Ultra slot checklist, then choose the access model
+   (default: HTTPS behind Marmalade logins, optionally with Nginx basic auth).
+5. **Phase 5.3-5.5:** build individual logins, per-user sessions, proxy/HTTPS
+   support, packaging, backups, and the staged rollout.
+6. Phase 3 episode-refresh gates, existing-series episode requests, metadata
+   refresh scopes, per-person usage limits (4.C), and Radarr remain later, in
+   that order of priority, and do not block the series beta.

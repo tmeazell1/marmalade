@@ -26,6 +26,8 @@ type seriesPreviewFixture struct {
 	status    string
 	profiles  string
 	roots     string
+	disk      string
+	tags      string
 	managed   string
 	lookup    string
 	hook      func(*http.Request)
@@ -265,6 +267,8 @@ func newSeriesPreviewFixture(t *testing.T) (*Web, *seriesPreviewFixture) {
 		profiles: `[{"id":3,"name":"HD fake-key"}]`,
 		roots:    `[{"id":5,"path":"/private/media","accessible":true},{"id":6,"path":"/private/offline","accessible":false}]`,
 		managed:  `[{"id":8,"title":"Other series","tvdbId":456}]`,
+		disk:     `[{"path":"/private","freeSpace":500,"totalSpace":1000}]`,
+		tags:     `[]`,
 		lookup:   `[{"title":"Fixture Series","tvdbId":123,"year":2024,"seriesType":"standard","seasons":[{"seasonNumber":2},{"seasonNumber":0},{"seasonNumber":1}]}]`,
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -286,11 +290,16 @@ func newSeriesPreviewFixture(t *testing.T) (*Web, *seriesPreviewFixture) {
 		}
 		fixture.mu.RLock()
 		status, profiles, roots, managed, lookup, hook := fixture.status, fixture.profiles, fixture.roots, fixture.managed, fixture.lookup, fixture.hook
+		disk, tags := fixture.disk, fixture.tags
 		fixture.mu.RUnlock()
 		if hook != nil {
 			hook(req)
 		}
 		switch req.URL.Path {
+		case "/api/v3/diskspace":
+			_, _ = fmt.Fprint(w, disk)
+		case "/api/v3/tag":
+			_, _ = fmt.Fprint(w, tags)
 		case "/api/v3/system/status":
 			_, _ = fmt.Fprint(w, status)
 		case "/api/v3/qualityprofile":

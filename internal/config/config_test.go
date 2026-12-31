@@ -30,6 +30,25 @@ func TestLoadYAMLAndEnvironment(t *testing.T) {
 	}
 }
 
+func TestLoadSeriesAddPolicy(t *testing.T) {
+	load := func(name, value string) (Config, error) {
+		return Load("", func(key string) (string, bool) { return value, key == name })
+	}
+	cfg, err := load("MARMALADE_HOUSEHOLD_NAMES", " Alex, ,Mary Jo ,")
+	if err != nil || strings.Join(cfg.HouseholdNames, "|") != "Alex|Mary Jo" {
+		t.Fatalf("unexpected household names %q: %v", cfg.HouseholdNames, err)
+	}
+	cfg, err = load("MARMALADE_MIN_FREE_PERCENT", "7.5")
+	if err != nil || cfg.MinFreePercent != 7.5 {
+		t.Fatalf("unexpected threshold %v: %v", cfg.MinFreePercent, err)
+	}
+	for _, value := range []string{"0", "100", "-3", "NaN", "three"} {
+		if _, err := load("MARMALADE_MIN_FREE_PERCENT", value); err == nil {
+			t.Errorf("invalid threshold %q accepted", value)
+		}
+	}
+}
+
 func TestLoadRejectsUnknownAndInvalidBudget(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, []byte("private-title-fake-secret: value\n"), 0600); err != nil {

@@ -23,6 +23,18 @@ type DiskSpace struct {
 	TotalSpace int64  `json:"totalSpace"`
 }
 
+// Volume is a DiskSpace reading that keeps absent sizes distinguishable from zero.
+type Volume struct {
+	Path       string `json:"path"`
+	FreeSpace  *int64 `json:"freeSpace"`
+	TotalSpace *int64 `json:"totalSpace"`
+}
+
+type Tag struct {
+	ID    int    `json:"id"`
+	Label string `json:"label"`
+}
+
 type Page[T any] struct {
 	Page         int `json:"page"`
 	PageSize     int `json:"pageSize"`

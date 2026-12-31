@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tmeazell1/marmalade/internal/addgate"
 	"github.com/tmeazell1/marmalade/internal/approval"
 	"github.com/tmeazell1/marmalade/internal/clients/jellyfin"
 	"github.com/tmeazell1/marmalade/internal/clients/sonarr"
@@ -38,6 +39,28 @@ type Web struct {
 	liveSeriesTVDBID  int
 	seriesEndpointRef string
 	defaultSeriesAdds bool
+	minFreePercent    float64
+	household         addgate.Household
+	quota             addgate.QuotaReader
+}
+
+// WithStorageQuota gates additions on the account quota instead of the disks
+// Sonarr reports.
+func (w *Web) WithStorageQuota(quota addgate.QuotaReader) *Web {
+	configured := *w
+	configured.quota = quota
+	return &configured
+}
+
+// WithSeriesAddPolicy applies the configured storage floor and household roster.
+// A zero percentage keeps the default.
+func (w *Web) WithSeriesAddPolicy(minFreePercent float64, household addgate.Household) *Web {
+	configured := *w
+	if minFreePercent != 0 {
+		configured.minFreePercent = minFreePercent
+	}
+	configured.household = household
+	return &configured
 }
 
 // NewWebWithSeriesAddPreview attaches read-only series preparation before serving.
@@ -56,6 +79,7 @@ func NewWebWithSeriesAddPreview(web *Web, client *sonarr.Client, redact func(str
 	configured.liveSeriesTVDBID = 0
 	configured.seriesEndpointRef = ""
 	configured.defaultSeriesAdds = false
+	configured.minFreePercent = addgate.DefaultMinFreePercent
 	return &configured, nil
 }
 
@@ -282,6 +306,7 @@ func (w *Web) handleChat(out http.ResponseWriter, req *http.Request) {
 	ctx := req.Context()
 	var pending *seriesProposalResult
 	alreadyManaged := false
+	blockedReason := ""
 	if w.defaultSeriesAdds && w.approvals != nil && w.sonarr != nil && w.redact != nil && w.seriesKey != "" {
 		ctx = tools.WithSeriesAddRequest(ctx, func(ctx context.Context, tvdbID int) (tools.SeriesAddCandidate, error) {
 			if pending != nil {
@@ -294,6 +319,10 @@ func (w *Web) handleChat(out http.ResponseWriter, req *http.Request) {
 			proposal, _, err := w.createSeriesProposal(req.WithContext(ctx), settings, true)
 			if err != nil {
 				alreadyManaged = errors.Is(err, errSeriesAlreadyManaged)
+				var blocked *addgate.Blocked
+				if errors.As(err, &blocked) {
+					blockedReason = blocked.Reason
+				}
 				return tools.SeriesAddCandidate{}, err
 			}
 			pending = &proposal
@@ -306,15 +335,25 @@ func (w *Web) handleChat(out http.ResponseWriter, req *http.Request) {
 			w.seriesAddReply(out, req, http.StatusOK, map[string]any{"answer": "This series is already in Sonarr.", "tools": traces})
 			return
 		}
+		if blockedReason != "" {
+			w.seriesAddReply(out, req, http.StatusOK, map[string]any{"answer": blockedReason, "tools": traces})
+			return
+		}
 		w.seriesAddReply(out, req, http.StatusBadGateway, map[string]any{"error": err.Error(), "tools": traces, "answer": answer})
 		return
 	}
 	response := map[string]any{"answer": answer, "tools": traces}
 	if pending != nil {
 		response["answer"] = "I found a match. Please confirm below."
-		response["confirmation"] = map[string]any{
+		confirmation := map[string]any{
 			"proposal_id": pending.ProposalID, "title": pending.Preview.Title, "year": pending.Preview.Year,
 		}
+		if w.household.Configured() {
+			confirmation["requesters"] = w.household.Names()
+		}
+		response["confirmation"] = confirmation
+	} else if blockedReason != "" {
+		response["answer"] = blockedReason
 	}
 	err = w.auth.withValid(req, func(check func() (time.Time, bool)) error {
 		if _, valid := check(); !valid {
@@ -652,8 +691,11 @@ clear.onclick=async()=>{clear.disabled=true;send.disabled=true;try{await post("/
 logout.onclick=async()=>{try{await post("/api/logout",{});location.reload()}catch(e){add("Error",e.message)}};
 function seriesConfirmation(d){
   const card=document.createElement("section"),question=document.createElement("p"),status=document.createElement("p"),confirm=document.createElement("button"),cancel=document.createElement("button");
-  card.className="entry";question.textContent="Add "+d.title+(d.year?" ("+d.year+")":"")+"? Searching for missing episodes may start downloads.";status.setAttribute("role","status");confirm.textContent="Add series";cancel.textContent="Cancel";card.append(question,confirm,cancel,status);messages.appendChild(card);
-  async function decide(action){confirm.disabled=true;cancel.disabled=true;status.textContent="Working...";try{const result=await post("/api/series-add/"+action,{proposal_id:d.proposal_id});status.textContent=result.status==="accepted"?"Sonarr accepted the addition; downloads and import are not yet confirmed.":result.status==="unknown"?"The outcome is unknown. Check Sonarr before trying again.":"Cancelled; nothing was added."}catch(e){status.textContent=e.code==="series_already_exists"?e.message:action==="live-confirm-add"?"Could not confirm the outcome. Check Sonarr before trying again. "+e.message:e.message;if(action==="live-cancel"){confirm.disabled=false;cancel.disabled=false}}}
+  card.className="entry";question.textContent="Add "+d.title+(d.year?" ("+d.year+")":"")+"? Searching for missing episodes may start downloads.";status.setAttribute("role","status");confirm.textContent="Add series";cancel.textContent="Cancel";card.append(question);
+  let who=null;
+  if(d.requesters){const label=document.createElement("label");who=document.createElement("select");who.add(new Option("Choose a name",""));for(const name of d.requesters)who.add(new Option(name,name));label.append("Who's asking?",who);card.append(label)}
+  card.append(confirm,cancel,status);messages.appendChild(card);
+  async function decide(action){const sending=action==="live-confirm-add",body={proposal_id:d.proposal_id};if(sending&&who){if(!who.value){status.textContent="Choose who is asking first.";return}body.requester=who.value}confirm.disabled=true;cancel.disabled=true;status.textContent="Working...";try{const result=await post("/api/series-add/"+action,body);status.textContent=result.status==="accepted"?"Sonarr accepted the addition; downloads and import are not yet confirmed.":result.status==="unknown"?"The outcome is unknown. Check Sonarr before trying again.":"Cancelled; nothing was added."}catch(e){const known=e.code==="series_already_exists"||e.code==="not_added"||e.code==="requester_required";status.textContent=known||!sending?e.message:"Could not confirm the outcome. Check Sonarr before trying again. "+e.message;if(!sending||e.code==="requester_required"){confirm.disabled=false;cancel.disabled=false}}}
   confirm.onclick=()=>decide("live-confirm-add");cancel.onclick=()=>decide("live-cancel");
 }
 const approvalItem=document.getElementById("approvalItem"),propose=document.getElementById("propose"),approvalStatus=document.getElementById("approvalStatus");

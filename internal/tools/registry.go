@@ -9,12 +9,14 @@ import (
 	"sort"
 	"time"
 
+	"github.com/tmeazell1/marmalade/internal/addgate"
 	"github.com/tmeazell1/marmalade/internal/clients/jellyfin"
 	"github.com/tmeazell1/marmalade/internal/clients/prowlarr"
 	"github.com/tmeazell1/marmalade/internal/clients/qbittorrent"
 	"github.com/tmeazell1/marmalade/internal/clients/radarr"
 	"github.com/tmeazell1/marmalade/internal/clients/sabnzbd"
 	"github.com/tmeazell1/marmalade/internal/clients/sonarr"
+	"github.com/tmeazell1/marmalade/internal/clients/ultra"
 	"github.com/tmeazell1/marmalade/internal/config"
 	"github.com/tmeazell1/marmalade/internal/httpclient"
 	"github.com/tmeazell1/marmalade/internal/obs"
@@ -55,9 +57,12 @@ type Registry struct {
 	sabnzbd     *sabnzbd.Client
 	qbittorrent *qbittorrent.Client
 	redact      func(string) string
+	quota       addgate.QuotaReader
 	entries     map[string]registered
-	familyOnly  bool
-	familyUsers map[string]bool
+	// minFreePercent is the floor below which series additions are refused.
+	minFreePercent float64
+	familyOnly     bool
+	familyUsers    map[string]bool
 	// ceiling is the highest permission tier that may be listed or executed.
 	ceiling Tier
 }
@@ -83,6 +88,16 @@ func New(cfg config.Config, http *httpclient.Client) (*Registry, error) {
 	}
 	if r.qbittorrent, err = qbittorrent.New(cfg.QBittorrent, http); err != nil {
 		return nil, fmt.Errorf("qBittorrent configuration: %w", err)
+	}
+	if cfg.Ultra.URL != "" || cfg.Ultra.APIKey != "" {
+		quota, err := ultra.New(cfg.Ultra, http)
+		if err != nil {
+			return nil, fmt.Errorf("ULTRA_API_URL / ULTRA_API_TOKEN: %w", err)
+		}
+		r.quota = quota
+	}
+	if r.minFreePercent = cfg.MinFreePercent; r.minFreePercent == 0 {
+		r.minFreePercent = addgate.DefaultMinFreePercent
 	}
 	r.redact = cfg.Redactor()
 	r.ceiling = TierRead

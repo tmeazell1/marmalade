@@ -255,7 +255,7 @@ func (c *Client) logAttempt(ctx context.Context, service, method, outcome string
 
 func safeService(service string) string {
 	switch service {
-	case "Sonarr", "Radarr", "Prowlarr", "Jellyfin", "SABnzbd", "qBittorrent", "ntfy":
+	case "Sonarr", "Radarr", "Prowlarr", "Jellyfin", "SABnzbd", "qBittorrent", "Ultra", "ntfy":
 		return service
 	default:
 		return "other"

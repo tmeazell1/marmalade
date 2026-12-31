@@ -33,6 +33,7 @@ type Service struct {
 
 type Config struct {
 	Sonarr, Radarr, Prowlarr, Jellyfin, SABnzbd, QBittorrent Service
+	Ultra                                                    Service // optional account quota endpoint
 	OpenAIKey                                                Secret
 	OpenAIModel                                              string
 	OpenAIMonthlyBudgetUSD                                   float64
@@ -40,6 +41,8 @@ type Config struct {
 	WebPassword                                              Secret
 	WatchInterval                                            time.Duration
 	HistoryDays                                              int
+	MinFreePercent                                           float64 // zero means the default
+	HouseholdNames                                           []string
 }
 
 // Redactor returns a function that removes configured secrets and service URLs from text.
@@ -50,7 +53,7 @@ func (c Config) Redactor() func(string) string {
 			secrets = append(secrets, value)
 		}
 	}
-	for _, s := range []Service{c.Sonarr, c.Radarr, c.Prowlarr, c.Jellyfin, c.SABnzbd, c.QBittorrent} {
+	for _, s := range []Service{c.Sonarr, c.Radarr, c.Prowlarr, c.Jellyfin, c.SABnzbd, c.QBittorrent, c.Ultra} {
 		add(s.URL)
 		add(string(s.APIKey))
 		add(s.Username)
@@ -76,6 +79,8 @@ var names = map[string]bool{
 	"QBITORRENT_USER": true, "QBITORRENT_PASSWORD": true,
 	"NTFY_TOPIC": true, "OPENAI_MONTHLY_BUDGET_USD": true,
 	"MARMALADE_WEB_PASSWORD": true, "MARMALADE_WATCH_INTERVAL": true, "MARMALADE_HISTORY_DAYS": true,
+	"MARMALADE_MIN_FREE_PERCENT": true, "MARMALADE_HOUSEHOLD_NAMES": true,
+	"ULTRA_API_URL": true, "ULTRA_API_TOKEN": true,
 }
 
 // Load reads an optional YAML mapping and overlays process environment variables.
@@ -134,7 +139,23 @@ func Load(path string, lookup func(string) (string, bool)) (Config, error) {
 			return Config{}, fmt.Errorf("MARMALADE_HISTORY_DAYS must be a whole number from 0 to 3650")
 		}
 	}
+	var minFree float64
+	if value := values["MARMALADE_MIN_FREE_PERCENT"]; value != "" {
+		var err error
+		minFree, err = strconv.ParseFloat(value, 64)
+		if err != nil || !(minFree > 0 && minFree < 100) {
+			return Config{}, fmt.Errorf("MARMALADE_MIN_FREE_PERCENT must be a number above 0 and below 100")
+		}
+	}
+	var household []string
+	for _, name := range strings.Split(values["MARMALADE_HOUSEHOLD_NAMES"], ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			household = append(household, name)
+		}
+	}
 	return Config{
+		MinFreePercent: minFree, HouseholdNames: household,
+		Ultra:       Service{URL: values["ULTRA_API_URL"], APIKey: Secret(values["ULTRA_API_TOKEN"])},
 		Sonarr:      Service{URL: values["SONARR_URL"], APIKey: Secret(values["SONARR_API_KEY"])},
 		Radarr:      Service{URL: values["RADARR_URL"], APIKey: Secret(values["RADARR_API_KEY"])},
 		Prowlarr:    Service{URL: values["PROWLARR_URL"], APIKey: Secret(values["PROWLARR_API_KEY"])},

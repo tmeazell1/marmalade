@@ -164,6 +164,11 @@ search. **Search may start downloads.** The required profile and destination
 must exist. Sonarr acceptance does not confirm download or import.
 If you remove a previously added series from Sonarr, a new confirmed request
 can add it again after checking that it is absent.
+Additions are refused when the destination drive has less than 3% free or cannot
+be read (`MARMALADE_MIN_FREE_PERCENT`). On Ultra.cc, set `ULTRA_API_URL` and
+`ULTRA_API_TOKEN` to measure your account quota instead; you can then ask the chat
+how much space is available. Set `MARMALADE_HOUSEHOLD_NAMES` to ask
+who is requesting and tag the series `added-by-<name>` in Sonarr.
 
 Live series additions are enabled by default for an eligible Sonarr endpoint.
 Terminal and family chat remain read-only. See the

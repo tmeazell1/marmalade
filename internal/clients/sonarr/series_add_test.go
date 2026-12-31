@@ -97,6 +97,22 @@ func TestAddSeriesClassifiesResponseConservatively(t *testing.T) {
 	}
 }
 
+func TestAddSeriesRequiresTheRequestedTagInTheResponse(t *testing.T) {
+	for tags, ok := range map[string]bool{`,"tags":[7]`: true, `,"tags":[8]`: false, `,"tags":[]`: false, ``: false} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, strings.TrimSuffix(createdSeriesJSON, "}")+tags+"}")
+		}))
+		draft := testSeriesAddRequest()
+		draft.Tags = []int{7}
+		_, err := testSonarrClient(t, server.URL, httpclient.New(nil)).AddSeries(context.Background(), draft)
+		server.Close()
+		if (err == nil) != ok {
+			t.Errorf("response %q: %v", tags, err)
+		}
+	}
+}
+
 func TestAddSeriesRejectsUnsupportedDraftBeforeSending(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
@@ -116,7 +132,8 @@ func TestAddSeriesRejectsUnsupportedDraftBeforeSending(t *testing.T) {
 		{"unknown monitor", func(r *SeriesAddRequest) { r.AddOptions.Monitor = "future" }},
 		{"inconsistent monitoring", func(r *SeriesAddRequest) { r.Monitored = true }},
 		{"nil tags", func(r *SeriesAddRequest) { r.Tags = nil }},
-		{"tags", func(r *SeriesAddRequest) { r.Tags = []int{1} }},
+		{"two tags", func(r *SeriesAddRequest) { r.Tags = []int{1, 2} }},
+		{"zero tag", func(r *SeriesAddRequest) { r.Tags = []int{0} }},
 		{"search missing", func(r *SeriesAddRequest) { r.AddOptions.SearchForMissingEpisodes = true }},
 		{"search cutoff", func(r *SeriesAddRequest) { r.AddOptions.SearchForCutoffUnmetEpisodes = true }},
 	} {

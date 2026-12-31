@@ -38,7 +38,7 @@ func TestDefaultSeriesAddDurableBarriersAcrossHandles(t *testing.T) {
 		seedFutureSeriesProposal(t, first, p.id, p.target, now)
 	}
 	claim := func(s *Store, proposal, attempt string, watermark int64) error {
-		return s.ClaimDefaultSeriesAdd(ctx, proposal, attempt, "owner", endpoint, seriesClaimEvidence(), testClaimTime(now), watermark)
+		return s.ClaimDefaultSeriesAdd(ctx, proposal, attempt, "owner", endpoint, seriesClaimEvidence(), testClaimTime(now), watermark, "")
 	}
 	before, err := first.SeriesAddAuditWatermark(ctx)
 	if err != nil {
@@ -88,7 +88,7 @@ func TestDefaultSeriesAddHonorsExistingAttemptsAndKillSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedFutureSeriesProposal(t, s, "legacy", "sonarr:tvdb:123", now)
-	if err := s.ClaimSeriesAdd(ctx, "legacy", "legacy-attempt", "owner", endpoint, seriesClaimEvidence(), testClaimTime(now)); err != nil {
+	if err := s.ClaimSeriesAdd(ctx, "legacy", "legacy-attempt", "owner", endpoint, seriesClaimEvidence(), testClaimTime(now), ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.TransitionProposal(ctx, "legacy", "legacy-attempt", approval.Accepted, "owner", "accepted", approval.Evidence{VerifiedAcceptance: true}, now); err != nil {
@@ -98,14 +98,14 @@ func TestDefaultSeriesAddHonorsExistingAttemptsAndKillSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedFutureSeriesProposal(t, s, "same", "sonarr:tvdb:123", now)
-	if err := s.ClaimDefaultSeriesAdd(ctx, "same", "same-attempt", "owner", endpoint, seriesClaimEvidence(), testClaimTime(now), 0); err == nil {
+	if err := s.ClaimDefaultSeriesAdd(ctx, "same", "same-attempt", "owner", endpoint, seriesClaimEvidence(), testClaimTime(now), 0, ""); err == nil {
 		t.Fatal("legacy attempt after stale check was ignored")
 	}
 	seedFutureSeriesProposal(t, s, "new", "sonarr:tvdb:456", now)
 	if err := s.SetLiveActionsEnabled(ctx, false, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ClaimDefaultSeriesAdd(ctx, "new", "disabled-attempt", "owner", endpoint, seriesClaimEvidence(), testClaimTime(now), 0); err == nil {
+	if err := s.ClaimDefaultSeriesAdd(ctx, "new", "disabled-attempt", "owner", endpoint, seriesClaimEvidence(), testClaimTime(now), 0, ""); err == nil {
 		t.Fatal("disabled additions accepted a claim")
 	}
 }
@@ -141,7 +141,7 @@ func TestDefaultSeriesAddConcurrentHandlesClaimOnce(t *testing.T) {
 	}{{first, "first"}, {second, "second"}} {
 		go func(s *Store, id string) {
 			<-start
-			results <- s.ClaimDefaultSeriesAdd(ctx, id, id+"-attempt", "owner", endpoint, seriesClaimEvidence(), testClaimTime(now), watermark)
+			results <- s.ClaimDefaultSeriesAdd(ctx, id, id+"-attempt", "owner", endpoint, seriesClaimEvidence(), testClaimTime(now), watermark, "")
 		}(entry.db, entry.id)
 	}
 	close(start)
