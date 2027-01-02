@@ -76,6 +76,14 @@ type HouseholdActionPrincipal struct {
 	CredentialVersion int64
 }
 
+type HouseholdAdminAuditEvent struct {
+	ID          int64
+	Actor       string
+	Action      string
+	AccountName string
+	OccurredAt  time.Time
+}
+
 // migrations are append-only. Version 1 is the Phase 1 schema (idempotent so it
 // adopts existing databases); later versions must only add to it.
 var migrations = []dbmigrate.Step{
@@ -234,6 +242,20 @@ var migrations = []dbmigrate.Step{
 			PRIMARY KEY(name, day),
 			FOREIGN KEY(name) REFERENCES household_accounts(name)
 		)`,
+	},
+	{
+		`CREATE TABLE household_admin_audit (
+			id INTEGER PRIMARY KEY,
+			actor TEXT NOT NULL,
+			action TEXT NOT NULL,
+			account_name TEXT NOT NULL,
+			occurred_at INTEGER NOT NULL
+		)`,
+		`CREATE INDEX household_admin_audit_time ON household_admin_audit(occurred_at, id)`,
+	},
+	{
+		// The owner's pause. Unlike the enable flags, startup never clears it.
+		`INSERT INTO approval_settings(key, value, updated_at) VALUES ('series_adds_paused', 0, 0)`,
 	},
 }
 
@@ -511,14 +533,49 @@ func (s *Store) SetLiveActionsEnabled(ctx context.Context, enabled bool, now tim
 	return tx.Commit()
 }
 
+// SetSeriesAddsPaused records the owner's kill switch. Pausing also disables
+// current authorizations; resuming takes effect at the next start.
+func (s *Store) SetSeriesAddsPaused(ctx context.Context, paused bool, now time.Time) error {
+	value := 0
+	if paused {
+		value = 1
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE approval_settings SET value = ?, updated_at = ?
+		WHERE key = 'series_adds_paused'`, value, now.UnixMilli())
+	if err != nil {
+		return fmt.Errorf("could not update series-add pause: %w", err)
+	}
+	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+		return fmt.Errorf("series-add pause setting is missing")
+	}
+	if !paused {
+		return nil
+	}
+	return s.SetLiveActionsEnabled(ctx, false, now)
+}
+
+// SeriesAddsPaused reports whether the owner has paused series additions.
+func (s *Store) SeriesAddsPaused(ctx context.Context) (bool, error) {
+	var value int
+	if err := s.db.QueryRowContext(ctx, `SELECT value FROM approval_settings
+		WHERE key = 'series_adds_paused'`).Scan(&value); err != nil {
+		return false, fmt.Errorf("could not read series-add pause: %w", err)
+	}
+	return value == 1, nil
+}
+
 // DefaultSeriesAddsEnabled reports whether the configured endpoint may claim additions.
 func (s *Store) DefaultSeriesAddsEnabled(ctx context.Context, endpointRef string) (bool, error) {
 	if !validSeriesEndpointReference(endpointRef) {
 		return false, fmt.Errorf("invalid series endpoint reference")
 	}
+	paused, err := s.SeriesAddsPaused(ctx)
+	if err != nil || paused {
+		return false, err
+	}
 	var enabled bool
 	var bound string
-	err := s.db.QueryRowContext(ctx, `SELECT endpoint_ref, enabled FROM sonarr_series_add_defaults WHERE id = 1`).Scan(&bound, &enabled)
+	err = s.db.QueryRowContext(ctx, `SELECT endpoint_ref, enabled FROM sonarr_series_add_defaults WHERE id = 1`).Scan(&bound, &enabled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -1001,6 +1058,13 @@ func (s *Store) claimSeriesAddMode(ctx context.Context, id, attemptID, actorSess
 	now, valid := authorize()
 	if !valid {
 		return ErrApprovalSessionExpired
+	}
+	var paused int
+	if err := tx.QueryRowContext(ctx, `SELECT value FROM approval_settings WHERE key = 'series_adds_paused'`).Scan(&paused); err != nil {
+		return fmt.Errorf("could not read series-add pause: %w", err)
+	}
+	if paused != 0 {
+		return fmt.Errorf("series additions are paused")
 	}
 	var action, target, creator string
 	var createdAt, expiresAt int64

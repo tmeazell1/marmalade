@@ -42,11 +42,30 @@ func TestAdditionsDisableStopsPendingActionsWithoutServiceConfig(t *testing.T) {
 		t.Fatalf("disable failed: %d %s", code, errOut.String())
 	}
 	saved, err := state.GetProposal(ctx, proposal.ID)
-	if err != nil || saved.State != approval.Expired || !strings.Contains(out.String(), "disabled") {
+	if err != nil || saved.State != approval.Expired || !strings.Contains(out.String(), "paused") {
 		t.Fatalf("pending proposal survived kill switch: %+v %v", saved, err)
 	}
-	if code := runIO(ctx, []string{"additions", "--disable", "--confirm", "--state-db", path}, strings.NewReader(""), &out, &errOut); code != 2 {
-		t.Fatalf("conflicting disable/review flags accepted: %d", code)
+	// A restart re-enables the default, which must not undo the owner's pause.
+	if err := state.EnableDefaultSeriesAdds(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	if enabled, err := state.DefaultSeriesAddsEnabled(ctx, endpoint); err != nil || enabled {
+		t.Fatalf("restart undid the pause: %v %v", enabled, err)
+	}
+	if code := runIO(ctx, []string{"additions", "--enable", "--state-db", path}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("enable failed: %d %s", code, errOut.String())
+	}
+	if err := state.EnableDefaultSeriesAdds(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	if enabled, err := state.DefaultSeriesAddsEnabled(ctx, endpoint); err != nil || !enabled {
+		t.Fatalf("resume after restart failed: %v %v", enabled, err)
+	}
+	for _, flags := range [][]string{{"--disable", "--confirm"}, {"--enable", "--disable"}} {
+		args := append([]string{"additions", "--state-db", path}, flags...)
+		if code := runIO(ctx, args, strings.NewReader(""), &out, &errOut); code != 2 {
+			t.Fatalf("conflicting flags %v accepted: %d", flags, code)
+		}
 	}
 }
 

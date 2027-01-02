@@ -32,8 +32,106 @@ go run .\cmd\marmalade serve --household-loopback --disable-live-series-add
 
 Omitting the disable flag enables the
 existing default series-add flow after confirmation, subject to its gates.
-This prototype is not approved for family deployment or public access.
+The prototype has backend account authentication and CSRF checks, but it is
+not approved for family deployment until the actual Ultra route and the
+remaining rollout gates are checked.
 
+## Household authentication boundary
+
+The household handler requires a valid Marmalade account session for every
+sensitive API operation, whether the request arrives through Nginx or directly
+from another process on the shared host. Loopback binding, Nginx authentication,
+source addresses, and forwarded headers are not user authentication. The
+sign-in page carries a signed token that expires after an hour; signed-in
+requests use a session-bound CSRF token. Both also require the exact `Origin`.
+Server-side sessions are revocable, last at most 12 hours, and end on restart.
+In proxy mode the session cookie is `Secure`, `HttpOnly`, and
+`SameSite=Strict`, scoped to the configured household path. Upstream service and
+model keys stay in the backend.
+
+For the HTTPS route, `serve` accepts `--public-origin https://<public-host>`
+and an optional `--base-path /<path>`; both are valid only with
+`--household-loopback`. A public origin also requires `--tls-cert` and
+`--tls-key`: Nginx connects over HTTPS and accepts only that certificate, so
+another user who takes the port while Marmalade is down gets an error page
+instead of publishing a fake sign-in. The path must be preserved through Nginx so Marmalade
+can validate and strip it. Nginx must set (not pass through an untrusted
+client-supplied value for) `X-Marmalade-Client-IP`; Marmalade uses that header
+only for per-IP login throttling, never for identity or authorization.
+`deploy/ultra/verify.sh` checks the published route. It passed against real
+Nginx with TLS in a disposable container, not yet against Ultra. HSTS is
+optional and left off because it applies to every port on the hostname.
+
+Unix-domain sockets could add transport isolation if Nginx can reach a
+per-user socket with suitably restrictive permissions. Ultra's Nginx support,
+worker identity, and socket permissions have not been verified. The service
+uses loopback TCP; a socket would be an additional barrier, never a replacement
+for backend account authentication.
+
+## Linux build artifact
+
+CI uploads an amd64 Linux binary, `SHA256SUMS`, and `SOURCE_REVISION` as a
+workflow artifact. After downloading it, run `sha256sum -c SHA256SUMS` inside
+its directory and compare `SOURCE_REVISION` with the intended commit. This
+detects a damaged download; it does not independently establish who built the
+artifact. CI does not deploy it, and the household server is not yet approved
+for remote access.
+
+## Backups and restore preparation
+
+`marmalade backup --state-db <state> --budget-db <budget> --output <new-dir>`
+creates a new private directory with SQLite snapshots named `state.sqlite` and
+`budget.sqlite`. It uses `VACUUM INTO`, so committed WAL data is included, and
+runs SQLite integrity checks before writing `COMPLETE`. It refuses an existing
+output directory. A failed command may leave an incomplete directory; never
+use a backup without `COMPLETE`. Keep backups private: they contain household
+history, account data, audit records and model spending.
+The directory and file modes are restricted on POSIX systems; on Windows,
+ensure the containing folder's access-control permissions are private too.
+
+The two databases are captured separately, not as one atomic snapshot. Stop
+all Marmalade processes before taking a backup for migration or rollback.
+For recovery, first stop all instances and preserve the existing databases.
+Check for `COMPLETE`, copy both backup databases into a new private directory,
+and point the matching binary at those copies using `--state-db` and
+`--budget-db`. Start in read-only mode first and verify accounts and budget
+before enabling anything else. Older binaries may refuse newer schemas; use a
+backup from before the upgrade when rolling back.
+
+A restored backup cannot contain additions or spending recorded after it was
+taken. Check Sonarr and reconcile that missing period before enabling additions;
+do not use an older backup to bypass an unknown or in-flight add. Check model
+spending against the provider as well. If the Sonarr URL changes, the
+series-add endpoint binding also needs the migration handling in Phase 5.4 of
+the plan; do not edit the database to bypass it.
+
+For recurring backups, `deploy/systemd/marmalade-backup.timer` runs the
+timestamped `--output-root` mode daily at 04:00 UTC, with a randomized delay
+and 30-day retention. It removes only expired, complete Marmalade snapshots
+inside its private backup root; incomplete snapshots are retained for review.
+The timer is not enabled automatically. Verify the unit on the slot before
+enabling it, then use `systemctl --user enable --now marmalade-backup.timer`
+and check `systemctl --user list-timers marmalade-backup.timer`.
+
+The timer's pair of snapshots is not atomic. Stop Marmalade before taking a
+one-off backup for migration or rollback. The timer does not verify a restore
+on the slot.
+
+## Ultra deployment
+
+The [household beta runbook](household-runbook.md) covers installing, publishing,
+checking, operating and removing the slot deployment. `deploy/ultra/` holds the
+packaging, install, Nginx and verification files; `deploy/systemd/` holds the
+user units. `package.ps1` builds from your working tree and reads no secrets.
+The service starts read-only until `MARMALADE_SERVE_FLAGS` is cleared. It logs
+to `~/.local/state/marmalade/marmalade.log` and uses the default database
+location, `~/.config/marmalade/`, so owner commands need no `--state-db`.
+Nothing is enabled or published by the installer. Unix-domain socket support on
+Ultra is unverified; the service uses loopback TCP.
+
+The owner's pause, `marmalade additions --disable`, takes effect immediately and
+survives restarts. `additions --enable` removes it; additions resume at the next
+start. An addition already being sent may still finish.
 | Command | Use |
 | --- | --- |
 | `go run .\cmd\marmalade check` | Are all six services reachable and authenticated? |
@@ -137,7 +235,8 @@ fingerprint is stored in the database and an operator might infer the URL from
 it. Protect the endpoint and database and check the actual server; replacing a
 server at the same endpoint is not detected. If the endpoint is ineligible,
 `serve` reports that live additions are unavailable; chat cannot prepare an add.
-Use `serve --disable-live-series-add` to disable new claims; this cannot recall
+Use `additions --disable` to pause additions immediately and across restarts;
+`serve --disable-live-series-add` only affects that run. Neither can recall
 a dispatch already claimed. The optional exact-target legacy rollout remains
 available with its original flags and no-search, one-attempt limits. The
 Jellyfin rollout and default series additions cannot be active together. Independent

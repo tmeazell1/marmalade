@@ -118,6 +118,9 @@ func (s *Store) CreateHouseholdAccount(ctx context.Context, name, passwordHash s
 	if _, err := tx.ExecContext(ctx, `INSERT INTO household_accounts(name, password_hash) VALUES (?, ?)`, name, passwordHash); err != nil {
 		return fmt.Errorf("could not create household account: %w", err)
 	}
+	if err := appendHouseholdAdminAudit(ctx, tx, "account_created", name, time.Now()); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("could not commit household account creation: %w", err)
 	}
@@ -162,30 +165,37 @@ func (s *Store) ResetHouseholdPassword(ctx context.Context, name, passwordHash s
 	if !validAccountName(name) || !validPasswordHash(passwordHash) {
 		return fmt.Errorf("invalid household account")
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE household_accounts SET password_hash = ?,
+	return s.updateHouseholdAccount(ctx, name, "password_reset", `UPDATE household_accounts SET password_hash = ?,
 		credential_version = credential_version + 1 WHERE name = ?`, passwordHash, name)
-	return accountUpdateResult(result, err)
 }
 
 func (s *Store) SetHouseholdAccountDisabled(ctx context.Context, name string, disabled bool) error {
 	if !validAccountName(name) {
 		return fmt.Errorf("invalid household account")
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE household_accounts SET disabled = ?,
+	action := "account_enabled"
+	if disabled {
+		action = "account_disabled"
+	}
+	return s.updateHouseholdAccount(ctx, name, action, `UPDATE household_accounts SET disabled = ?,
 		credential_version = credential_version + 1 WHERE name = ?`, disabled, name)
-	return accountUpdateResult(result, err)
 }
 
 func (s *Store) RevokeHouseholdSessions(ctx context.Context, name string) error {
 	if !validAccountName(name) {
 		return fmt.Errorf("invalid household account")
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE household_accounts SET
+	return s.updateHouseholdAccount(ctx, name, "sessions_revoked", `UPDATE household_accounts SET
 		credential_version = credential_version + 1 WHERE name = ?`, name)
-	return accountUpdateResult(result, err)
 }
 
-func accountUpdateResult(result sql.Result, err error) error {
+func (s *Store) updateHouseholdAccount(ctx context.Context, name, action, query string, args ...any) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("could not begin household account update: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("could not update household account: %w", err)
 	}
@@ -196,5 +206,65 @@ func accountUpdateResult(result sql.Result, err error) error {
 	if count != 1 {
 		return ErrAccountNotFound
 	}
+	if err := appendHouseholdAdminAudit(ctx, tx, action, name, time.Now()); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("could not commit household account update: %w", err)
+	}
 	return nil
+}
+
+func appendHouseholdAdminAudit(ctx context.Context, tx *sql.Tx, action, name string, now time.Time) error {
+	switch action {
+	case "account_created", "password_reset", "account_disabled", "account_enabled", "sessions_revoked":
+	default:
+		return fmt.Errorf("invalid household administrator audit action")
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO household_admin_audit
+		(actor, action, account_name, occurred_at) VALUES ('owner-cli', ?, ?, ?)`,
+		action, name, now.UTC().UnixMilli()); err != nil {
+		return fmt.Errorf("could not record household administrator action: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) RecordHouseholdAdminListing(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("could not begin household administrator audit: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO household_admin_audit
+		(actor, action, account_name, occurred_at) VALUES ('owner-cli', 'accounts_listed', '', ?)`,
+		time.Now().UTC().UnixMilli()); err != nil {
+		return fmt.Errorf("could not record household administrator listing: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("could not commit household administrator listing: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) HouseholdAdminAuditEvents(ctx context.Context) ([]HouseholdAdminAuditEvent, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, actor, action, account_name, occurred_at
+		FROM household_admin_audit ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("could not read household administrator audit: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var events []HouseholdAdminAuditEvent
+	for rows.Next() {
+		var event HouseholdAdminAuditEvent
+		var occurredAt int64
+		if err := rows.Scan(&event.ID, &event.Actor, &event.Action, &event.AccountName, &occurredAt); err != nil {
+			return nil, fmt.Errorf("could not read household administrator audit event: %w", err)
+		}
+		event.OccurredAt = time.UnixMilli(occurredAt).UTC()
+		events = append(events, event)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("could not enumerate household administrator audit: %w", err)
+	}
+	return events, nil
 }

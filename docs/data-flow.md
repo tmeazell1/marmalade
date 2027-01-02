@@ -2,8 +2,9 @@
 
 This describes what Marmalade stores, logs, and sends, as implemented today.
 The loopback chat can send a confirmed series addition to Sonarr and may create
-a requester tag; other ordinary chat tools read media services. An experimental
-household interface is available on loopback only; remote access is not supported.
+a requester tag; other ordinary chat tools read media services. The household
+handler can be configured for an HTTPS reverse proxy, but the live Ultra route
+is unverified and remote access is not approved.
 
 ## What leaves your machine
 
@@ -33,10 +34,24 @@ rely on your Windows profile permissions). Never place these files in the reposi
 The in-development household account commands also store salted bcrypt password
 hashes, account names, status, and credential versions in `state.sqlite`.
 The generated password is shown once by the command and is not stored in
-plaintext. They are used by the experimental loopback household server, not
-the admin server. That server stores its own per-account chat exchanges when
-history is enabled, plus per-account daily message counts retained for seven
-days. Protect the database and backups accordingly.
+plaintext. They are used by the experimental household server, not the admin
+server. Every sensitive household API operation requires a valid server-side
+account session, including on direct loopback requests; proxy authentication
+and proxy or source-address headers are not treated as identity. Login and
+authenticated state-changing requests have separate CSRF checks. In configured
+proxy mode the session cookie is Secure, HttpOnly, SameSite=Strict, and scoped
+to the household base path. That server stores its own per-account chat
+exchanges when history is enabled, plus per-account daily message counts
+retained for seven days. After sign-in, up to eight recent saved exchanges are
+restored to that account's model context and sent on subsequent chat requests;
+deleting history clears that account's saved and in-memory conversation.
+Protect the database and backups accordingly. Owner account-management
+commands append persistent audit events containing the action, account name where applicable, actor
+`owner-cli`, and timestamp; they do not contain passwords. The owner or anyone
+with database access can read stored chats; the application does not provide
+an owner history browser.
+Deleting a conversation does not remove older backups or data already sent to
+the model provider.
 Its family tools send matched series, movie and episode titles to the model
 without service IDs or paths. Series queue results use matched series titles
 rather than release filenames or download IDs. A listing or reported file is

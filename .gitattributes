@@ -1,0 +1,5 @@
+# These run on Linux, so keep LF endings even on a Windows checkout.
+deploy/systemd/* text eol=lf
+deploy/ultra/*.sh text eol=lf
+deploy/ultra/*.conf text eol=lf
+deploy/ultra/server.env.example text eol=lf

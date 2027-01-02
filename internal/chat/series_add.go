@@ -438,6 +438,15 @@ func seriesActorReply(out http.ResponseWriter, actor seriesProposalActor, status
 	}
 }
 
+// seriesAddsOpen reports whether the household page should offer additions.
+func (w *Web) seriesAddsOpen(ctx context.Context) bool {
+	if !w.defaultSeriesAdds || w.approvals == nil {
+		return false
+	}
+	enabled, err := w.approvals.DefaultSeriesAddsEnabled(ctx, w.seriesEndpointRef)
+	return err == nil && enabled
+}
+
 type householdSeriesSelection struct {
 	title string
 	year  int
@@ -660,6 +669,28 @@ func (w *Web) decideSeriesAdd(out http.ResponseWriter, ctx context.Context, acto
 		seriesActorReply(out, actor, http.StatusServiceUnavailable, map[string]string{"error": "series proposal storage unavailable"})
 		return
 	}
+	// A household request rejected before dispatch has sent nothing, so say so plainly.
+	rejected := func(status int, adminMessage, householdMessage string) {
+		data := map[string]string{"error": adminMessage}
+		if actor.household != nil && proposal.State == approval.Proposed {
+			data = map[string]string{"error": householdMessage, "code": "not_added"}
+		}
+		seriesActorReply(out, actor, status, data)
+	}
+	const changed = "Something changed, so nothing was added. Ask to add it again."
+	const unreachable = "Marmalade couldn't check with the media server, so nothing was added. Try again in a few minutes."
+	if actor.household != nil && (proposal.State == approval.Proposed || proposal.State == approval.Expired) {
+		message := ""
+		if enabled, err := w.approvals.DefaultSeriesAddsEnabled(ctx, w.seriesEndpointRef); err == nil && !enabled {
+			message = "Series additions are paused, so nothing was added. Ask the owner for help."
+		} else if proposal.State == approval.Expired || !time.Now().Before(proposal.ExpiresAt) {
+			message = "That request expired, so nothing was added. Ask to add it again."
+		}
+		if message != "" {
+			seriesActorReply(out, actor, http.StatusConflict, map[string]string{"error": message, "code": "not_added"})
+			return
+		}
+	}
 	// Validate before changing state so a missing choice can simply be retried.
 	requesterTag := ""
 	sends := operation == "/api/series-add/live-dispatch" || operation == "/api/series-add/live-confirm-add"
@@ -692,21 +723,21 @@ func (w *Web) decideSeriesAdd(out http.ResponseWriter, ctx context.Context, acto
 			endpointRef, err = w.liveSeriesEndpoint()
 			if err != nil || endpointRef != snapshot.EndpointRef ||
 				(!w.defaultSeriesAdds && (snapshot.Input.TVDBID != w.liveSeriesTVDBID || *snapshot.Input.SearchMissing)) {
-				seriesActorReply(out, actor, http.StatusConflict, map[string]string{"error": "live series authorization changed; prepare a new proposal"})
+				rejected(http.StatusConflict, "live series authorization changed; prepare a new proposal", changed)
 				return
 			}
 		}
 		if operation == "/api/series-add/live-confirm-add" {
 			defaults, defaultsErr := w.defaultSeriesAddInput(ctx, snapshot.Input.TVDBID)
 			if defaultsErr != nil || !reflect.DeepEqual(defaults, snapshot.Input) {
-				seriesActorReply(out, actor, http.StatusConflict, map[string]string{"error": "series defaults changed or are unavailable; ask to add the series again"})
+				rejected(http.StatusConflict, "series defaults changed or are unavailable; ask to add the series again", unreachable)
 				return
 			}
 		}
 		if w.defaultSeriesAdds && (operation == "/api/series-add/live-confirm-add" || operation == "/api/series-add/live-dispatch") {
 			auditBeforeCheck, err = w.approvals.SeriesAddAuditWatermark(ctx)
 			if err != nil {
-				seriesActorReply(out, actor, http.StatusServiceUnavailable, map[string]string{"error": "could not check previous series additions"})
+				rejected(http.StatusServiceUnavailable, "could not check previous series additions", unreachable)
 				return
 			}
 		}
@@ -725,7 +756,11 @@ func (w *Web) decideSeriesAdd(out http.ResponseWriter, ctx context.Context, acto
 		}
 		if err != nil || draft == nil || !reflect.DeepEqual(preview, snapshot.Preview) ||
 			!hmac.Equal([]byte(digest), []byte(snapshot.RequestDigest)) || (live && !draft.ValidForInitialAdd()) {
-			seriesActorReply(out, actor, http.StatusConflict, map[string]string{"error": "series preview changed or is unavailable; prepare a new plan"})
+			message := changed
+			if err != nil {
+				message = unreachable
+			}
+			rejected(http.StatusConflict, "series preview changed or is unavailable; prepare a new plan", message)
 			return
 		}
 		to, outcome = approval.Approved, "approved"
@@ -751,7 +786,7 @@ func (w *Web) decideSeriesAdd(out http.ResponseWriter, ctx context.Context, acto
 	if errors.Is(err, errSessionInvalid) || errors.Is(err, store.ErrApprovalSessionExpired) {
 		writeJSON(out, http.StatusUnauthorized, map[string]string{"error": "sign in required"})
 	} else if err != nil {
-		writeJSON(out, http.StatusConflict, map[string]string{"error": "series proposal could not be changed"})
+		rejected(http.StatusConflict, "series proposal could not be changed", changed)
 	} else if operation == "/api/series-add/live-confirm-add" {
 		w.dispatchLiveSeriesAdd(out, ctx, actor, proposal, endpointRef, draft, auditBeforeCheck, requesterTag)
 	}
@@ -834,7 +869,12 @@ func (w *Web) dispatchLiveSeriesAdd(out http.ResponseWriter, ctx context.Context
 		return
 	}
 	if err != nil {
-		seriesActorReply(out, actor, http.StatusConflict, map[string]string{"error": "series dispatch was not authorized, was already attempted, or another dispatch needs review. If this keeps happening, ask the owner to run: marmalade additions"})
+		data := map[string]string{"error": "series dispatch was not authorized, was already attempted, or another dispatch needs review. If this keeps happening, ask the owner to run: marmalade additions"}
+		if actor.household != nil {
+			// The claim failed, so this request sent nothing to Sonarr.
+			data = map[string]string{"error": "Nothing was sent this time. The owner may need to check an earlier request first.", "code": "not_added"}
+		}
+		seriesActorReply(out, actor, http.StatusConflict, data)
 		return
 	}
 	_, sendErr := w.sonarr.AddSeries(ctx, tagged)

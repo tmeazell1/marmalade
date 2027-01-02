@@ -1,0 +1,9 @@
+[Unit]
+Description=Create a private SQLite backup of Marmalade state
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=%h/.local/opt/marmalade/current/marmalade backup --output-root %h/.local/state/marmalade/backups --retention-days 30
+StandardOutput=append:%h/.local/state/marmalade/marmalade.log
+StandardError=append:%h/.local/state/marmalade/marmalade.log

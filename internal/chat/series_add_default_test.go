@@ -15,6 +15,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/tmeazell1/marmalade/internal/agent"
+	"github.com/tmeazell1/marmalade/internal/approval"
 	"github.com/tmeazell1/marmalade/internal/clients/sonarr"
 	"github.com/tmeazell1/marmalade/internal/config"
 	"github.com/tmeazell1/marmalade/internal/httpclient"
@@ -190,14 +191,21 @@ func TestHouseholdProposalUsesStoredAccountSession(t *testing.T) {
 	pausedRequest := httptest.NewRequest(http.MethodPost, "/family/api/series-confirm",
 		strings.NewReader(fmt.Sprintf(`{"proposal_id":%q}`, turn.proposal.ProposalID)))
 	web.handleHouseholdSeriesConfirm(paused, pausedRequest, auth, token)
-	if paused.Code == http.StatusOK || fixture.writes.Load() != 0 {
-		t.Fatalf("kill switch allowed an addition: %d %s", paused.Code, paused.Body.String())
+	if paused.Code == http.StatusOK || fixture.writes.Load() != 0 ||
+		!strings.Contains(paused.Body.String(), `"code":"not_added"`) || !strings.Contains(paused.Body.String(), "paused") {
+		t.Fatalf("kill switch allowed an addition or explained it poorly: %d %s", paused.Code, paused.Body.String())
 	}
 	if _, _, err := web.prepareHouseholdSeries(ctx, actor, "Fixture Series", 2024); !errors.Is(err, errSeriesPaused) {
 		t.Fatalf("paused additions prepared a new proposal: %v", err)
 	}
 	if err := web.approvals.EnableDefaultSeriesAdds(ctx, web.seriesEndpointRef); err != nil {
 		t.Fatal(err)
+	}
+	expired := httptest.NewRecorder()
+	web.handleHouseholdSeriesConfirm(expired, httptest.NewRequest(http.MethodPost, "/family/api/series-confirm",
+		strings.NewReader(fmt.Sprintf(`{"proposal_id":%q}`, turn.proposal.ProposalID))), auth, token)
+	if !strings.Contains(expired.Body.String(), `"code":"not_added"`) || !strings.Contains(expired.Body.String(), "expired") || fixture.writes.Load() != 0 {
+		t.Fatalf("expired request was unclear: %d %s", expired.Code, expired.Body.String())
 	}
 	if err := web.approvals.RevokeHouseholdSessions(ctx, "Alice"); err != nil {
 		t.Fatal(err)
@@ -273,6 +281,213 @@ func TestHouseholdConfirmationBindsSessionAndRequester(t *testing.T) {
 	}
 	if rec := confirm(alice, body); rec.Code == http.StatusOK || fixture.writes.Load() != 2 {
 		t.Fatalf("repeated confirmation sent another add: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHouseholdConfirmationRevokedDuringDispatch(t *testing.T) {
+	web, fixture, _ := chatSeriesFixture(t)
+	ctx := context.Background()
+	password := "household-test-password"
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := web.approvals.CreateHouseholdAccount(ctx, "Alice", string(hash)); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := newStoredFamilyAuth(web.approvals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, token := auth.login("Alice", password)
+	if status != http.StatusOK {
+		t.Fatal("could not sign in test account")
+	}
+	actor, err := auth.seriesActor(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proposal, _, err := web.prepareHouseholdSeries(ctx, actor, "Fixture Series", 2024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.mu.Lock()
+	fixture.tags = `[{"id":7,"label":"added-by-alice"}]`
+	fixture.writeHook = func(w http.ResponseWriter, req *http.Request) {
+		var draft sonarr.SeriesAddRequest
+		if err := json.NewDecoder(req.Body).Decode(&draft); err != nil {
+			t.Error(err)
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if err := web.approvals.RevokeHouseholdSessions(ctx, "Alice"); err != nil {
+			t.Error(err)
+			http.Error(w, "revoke failed", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": 42, "title": draft.Title, "tvdbId": draft.TVDBID,
+			"qualityProfileId": draft.QualityProfileID, "rootFolderPath": draft.RootFolderPath,
+			"seriesType": draft.SeriesType, "seasonFolder": draft.SeasonFolder,
+			"monitored": draft.Monitored, "monitorNewItems": draft.MonitorNewItems, "tags": draft.Tags,
+		})
+	}
+	fixture.mu.Unlock()
+	out := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/family/api/series-confirm",
+		strings.NewReader(fmt.Sprintf(`{"proposal_id":%q}`, proposal.ProposalID)))
+	web.handleHouseholdSeriesConfirm(out, req, auth, token)
+	saved, err := web.approvals.GetProposal(ctx, proposal.ProposalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Code != http.StatusUnauthorized || saved.State != approval.Accepted || fixture.writes.Load() != 1 {
+		t.Fatalf("expected accepted dispatch with unauthorized response: status=%d state=%s writes=%d",
+			out.Code, saved.State, fixture.writes.Load())
+	}
+}
+
+func TestHouseholdPendingProposalCannotSurviveRestart(t *testing.T) {
+	web, fixture, _ := chatSeriesFixture(t)
+	ctx := context.Background()
+	password := "household-test-password"
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := web.approvals.CreateHouseholdAccount(ctx, "Alice", string(hash)); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := newStoredFamilyAuth(web.approvals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, oldToken := auth.login("Alice", password)
+	if status != http.StatusOK {
+		t.Fatal("could not sign in test account")
+	}
+	actor, err := auth.seriesActor(oldToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proposal, _, err := web.prepareHouseholdSeries(ctx, actor, "Fixture Series", 2024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restartedAuth, err := newStoredFamilyAuth(web.approvals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, newToken := restartedAuth.login("Alice", password)
+	if status != http.StatusOK {
+		t.Fatal("could not sign in after restart")
+	}
+	confirm := func(token string) *httptest.ResponseRecorder {
+		out := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/family/api/series-confirm",
+			strings.NewReader(fmt.Sprintf(`{"proposal_id":%q}`, proposal.ProposalID)))
+		web.handleHouseholdSeriesConfirm(out, req, restartedAuth, token)
+		return out
+	}
+	if rec := confirm(oldToken); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("old session survived restart: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := confirm(newToken); rec.Code != http.StatusNotFound || fixture.writes.Load() != 0 {
+		t.Fatalf("new session confirmed an old proposal: %d %s, writes=%d", rec.Code, rec.Body.String(), fixture.writes.Load())
+	}
+}
+
+func TestHouseholdUnknownOutcomeBlocksDuplicate(t *testing.T) {
+	for _, mode := range []string{"service error", "slow service"} {
+		t.Run(mode, func(t *testing.T) {
+			testHouseholdUnknownOutcomeBlocksDuplicate(t, mode)
+		})
+	}
+}
+
+func testHouseholdUnknownOutcomeBlocksDuplicate(t *testing.T, mode string) {
+	t.Helper()
+	web, fixture, _ := chatSeriesFixture(t)
+	ctx := context.Background()
+	password := "household-test-password"
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := web.approvals.CreateHouseholdAccount(ctx, "Alice", string(hash)); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := newStoredFamilyAuth(web.approvals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, token := auth.login("Alice", password)
+	if status != http.StatusOK {
+		t.Fatal("could not sign in test account")
+	}
+	actor, err := auth.seriesActor(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.mu.Lock()
+	fixture.tags = `[{"id":7,"label":"added-by-alice"}]`
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	fixture.writeHook = func(w http.ResponseWriter, _ *http.Request) {
+		if mode == "slow service" {
+			close(entered)
+			<-release
+		} else {
+			http.Error(w, "synthetic private service failure", http.StatusInternalServerError)
+		}
+	}
+	fixture.mu.Unlock()
+	confirm := func(ctx context.Context, id string) *httptest.ResponseRecorder {
+		out := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/family/api/series-confirm",
+			strings.NewReader(fmt.Sprintf(`{"proposal_id":%q}`, id))).WithContext(ctx)
+		web.handleHouseholdSeriesConfirm(out, req, auth, token)
+		return out
+	}
+	first, _, err := web.prepareHouseholdSeries(ctx, actor, "Fixture Series", 2024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec *httptest.ResponseRecorder
+	if mode == "slow service" {
+		requestCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		result := make(chan *httptest.ResponseRecorder, 1)
+		go func() { result <- confirm(requestCtx, first.ProposalID) }()
+		select {
+		case <-entered:
+			cancel()
+		case <-time.After(5 * time.Second):
+			cancel()
+			t.Fatal("slow service did not receive the add")
+		}
+		rec = <-result
+	} else {
+		rec = confirm(ctx, first.ProposalID)
+	}
+	saved, err := web.approvals.GetProposal(ctx, first.ProposalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"unknown"`) ||
+		strings.Contains(rec.Body.String(), "private") || saved.State != approval.Unknown || fixture.writes.Load() != 1 {
+		t.Fatalf("unknown result was not safely recorded: %d %s state=%s writes=%d",
+			rec.Code, rec.Body.String(), saved.State, fixture.writes.Load())
+	}
+	second, _, err := web.prepareHouseholdSeries(ctx, actor, "Fixture Series", 2024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = confirm(ctx, second.ProposalID)
+	if rec.Code == http.StatusOK || fixture.writes.Load() != 1 {
+		t.Fatalf("unknown result allowed a duplicate dispatch: %d %s writes=%d", rec.Code, rec.Body.String(), fixture.writes.Load())
 	}
 }
 
@@ -441,7 +656,13 @@ func TestHouseholdHTTPSProxyBoundary(t *testing.T) {
 		req := httptest.NewRequest(method, url, strings.NewReader(body))
 		req.RemoteAddr = remote
 		req.Header.Set("Origin", origin)
-		req.Header.Set("X-Marmalade-Token", family.token)
+		csrf := "invalid"
+		if strings.HasSuffix(req.URL.Path, "/api/login") {
+			csrf = family.newLoginCSRF()
+		} else if cookie != nil {
+			csrf = family.sessionCSRF(cookie.Value)
+		}
+		req.Header.Set("X-Marmalade-Token", csrf)
 		req.Header.Set("Content-Type", "application/json")
 		if clientIP != "" {
 			req.Header.Set("X-Marmalade-Client-IP", clientIP)
@@ -483,6 +704,22 @@ func TestHouseholdHTTPSProxyBoundary(t *testing.T) {
 		"https://chat.example.test", "192.0.2.1", "127.0.0.1:1234", `{}`, cookies[0])
 	if history.Code != http.StatusOK {
 		t.Fatalf("base-path API failed: %d %s", history.Code, history.Body.String())
+	}
+	root := request(http.MethodGet, "http://chat.example.test/marmalade/", "", "192.0.2.1", "127.0.0.1:1234", "", nil)
+	if root.Code != http.StatusSeeOther || root.Header().Get("Location") != "/marmalade/family" {
+		t.Fatalf("base path did not lead to the chat: %d %q", root.Code, root.Header().Get("Location"))
+	}
+	chatPage := func() string {
+		return request(http.MethodGet, "http://chat.example.test/marmalade/family", "", "192.0.2.1", "127.0.0.1:1234", "", cookies[0]).Body.String()
+	}
+	if !strings.Contains(chatPage(), "Nothing is added until you confirm") {
+		t.Fatal("open additions were not offered")
+	}
+	if err := web.approvals.SetSeriesAddsPaused(context.Background(), true, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(chatPage(), "Series additions are paused") {
+		t.Fatal("paused additions were still offered")
 	}
 }
 

@@ -705,6 +705,16 @@ func TestLiveSeriesRolloutBindsTargetAndEndpoint(t *testing.T) {
 	if err := s.ClaimSeriesAdd(ctx, proposal.ID, "wrong", "owner", other, seriesClaimEvidence(), testClaimTime(now), ""); err == nil {
 		t.Fatal("a different endpoint claimed the rollout")
 	}
+	// A rollout enabled after the owner's pause must still be refused at claim time.
+	if _, err := s.db.ExecContext(ctx, `UPDATE approval_settings SET value = 1 WHERE key = 'series_adds_paused'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClaimSeriesAdd(ctx, proposal.ID, "paused", "owner", endpoint, seriesClaimEvidence(), testClaimTime(now), ""); err == nil {
+		t.Fatal("a claim succeeded while series additions were paused")
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE approval_settings SET value = 0 WHERE key = 'series_adds_paused'`); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.ClaimSeriesAdd(ctx, proposal.ID, "attempt", "owner", endpoint, seriesClaimEvidence(), testClaimTime(now), ""); err != nil {
 		t.Fatal(err)
 	}

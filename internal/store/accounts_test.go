@@ -51,8 +51,22 @@ func TestHouseholdAccountsPersistAndTrackCredentialChanges(t *testing.T) {
 	if err != nil || len(accounts) != 2 || accounts[0].PasswordHash != "" || accounts[1].PasswordHash != "" {
 		t.Fatalf("account listing exposed credentials or lost account: %+v %v", accounts, err)
 	}
+	audit, err := s.HouseholdAdminAuditEvents(ctx)
+	wantActions := []string{"account_created", "account_created", "password_reset", "account_disabled", "sessions_revoked"}
+	if err != nil || len(audit) != len(wantActions) {
+		t.Fatalf("household administrator audit is incomplete: %+v %v", audit, err)
+	}
+	for i, action := range wantActions {
+		if audit[i].Actor != "owner-cli" || audit[i].Action != action || audit[i].AccountName == "" || audit[i].OccurredAt.IsZero() {
+			t.Fatalf("unexpected household administrator audit event %d: %+v", i, audit[i])
+		}
+	}
 	if err := s.SetHouseholdAccountDisabled(ctx, "missing", true); !errors.Is(err, ErrAccountNotFound) {
 		t.Fatalf("missing account update: %v", err)
+	}
+	audit, err = s.HouseholdAdminAuditEvents(ctx)
+	if err != nil || len(audit) != len(wantActions) {
+		t.Fatalf("failed account update was audited as successful: %+v %v", audit, err)
 	}
 	if err := s.CreateHouseholdAccount(ctx, "Bob", "plaintext"); err == nil {
 		t.Fatal("plaintext password was accepted")

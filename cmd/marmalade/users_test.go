@@ -57,4 +57,19 @@ func TestUsersCommands(t *testing.T) {
 	if code, _, _ := run("--add", "Bob", "--list"); code != 2 {
 		t.Fatal("multiple operations accepted")
 	}
+	s, err = store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	audit, err := s.HouseholdAdminAuditEvents(context.Background())
+	want := []string{"account_created", "account_disabled", "accounts_listed", "password_reset", "accounts_listed", "sessions_revoked"}
+	if err != nil || len(audit) != len(want) {
+		t.Fatalf("administrator operations were not audited: %+v %v", audit, err)
+	}
+	for i, action := range want {
+		if audit[i].Action != action || audit[i].Actor != "owner-cli" {
+			t.Fatalf("administrator audit event %d = %+v, want action %q", i, audit[i], action)
+		}
+	}
 }

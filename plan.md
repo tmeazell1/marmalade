@@ -806,8 +806,13 @@ it as a separate Phase 5 operations item.
   5588 GiB with 8% free. When `ULTRA_API_URL`/`ULTRA_API_TOKEN` are set, the
   gate reads the quota from Ultra's Storage/Traffic API script instead (fail
   closed, 60-second cache for its two-per-minute limit).
-- [ ] Owner: install that script and confirm the percentage `serve` prints
-  matches `quota -s`. Phase 5 hosting may read `quota -s` directly instead.
+- [x] Owner verified the configured quota API reading against both the Ultra
+  dashboard and `quota -s`: dashboard reports 7.82% available, while Marmalade
+  reports 7.8% free (rounded to one decimal); `quota -s` reports 5152 G used
+  of 5588 G. A read-only HTTPS request from the Ultra slot returned HTTP 200
+  and 436 GiB free of 5588 GiB (7.80%), consistent with the dashboard.
+- [x] Owner reports rotating the API token and confirming that Marmalade again
+  reports 7.8% free. No token value is recorded here.
 - [x] Tests: below/at/above threshold, rounding, missing or malformed fields,
   duplicate or unmatched mounts, free space dropping between proposal and
   confirmation, quota parsing and failures, and no write on blocked paths.
@@ -1099,22 +1104,75 @@ Checklist (record results in the runbook; nothing here is assumed):
   turn, against the slot's limits, and `quota -s` versus Sonarr `diskspace`
   (see 4.A).
 - [ ] Whether other slot users can connect to a `127.0.0.1` port on the shared
-  host. If they can, a loopback bind is not private; rely on login, rate
-  limits and unguessable secrets, and ask Ultra support if needed.
+  host. Treat loopback as reachable by other slot users regardless of the
+  result; backend account authentication and authorization must reject
+  unauthenticated direct requests. Never rely on loopback, source addresses,
+  Nginx authentication, or forwarded headers as identity.
+- [ ] Optional isolation: ask Ultra whether its Nginx can proxy to a per-user
+  Unix-domain socket, and verify Nginx worker identity and socket permissions.
+  Do not assume UDS support; it is an additional transport barrier, not a
+  substitute for backend authentication.
 - [ ] Optional: whether a private-network option (for example a userspace VPN)
   is permitted and practical for every family device.
 
-**Checklist started 2026-12-30:** Ultra's generic software and assigned-ports
-guides describe user-level custom applications and `app-ports free`; neither
-establishes that this particular slot supports the proposed deployment.
-Architecture, free assigned ports, user-systemd status, and quota have been
-requested from the owner. No slot results or access-model decision have been
-received yet. Copy a matching Linux test binary only after the
-architecture is known; do not expose the current loopback UI. CGO-disabled
+**Checklist update 2026-12-31:** The owner connected over SSH. `uname -m`
+reported `x86_64`, `app-ports free` listed unallocated ports (none is reserved
+for Marmalade yet), and `systemctl --user is-system-running` reported
+`running`. The latter does not establish restart or logout persistence.
+The owner has since rechecked that candidate port `40414` is still available;
+it has not been allocated to or used by Marmalade. `quota -s` reports 5152 G
+used of a 5588 G limit, approximately 436 G or 7.8% free from rounded values.
+The owner confirms the Ultra dashboard says 7.82% available and local Marmalade
+reports 7.8% free from the configured quota API, consistent to one decimal.
+The owner also tested the quota endpoint from the Ultra slot: a read-only HTTPS
+request returned HTTP 200 and 436.00 GiB free of 5588.00 GiB (7.80%).
+The owner copied the amd64 store-test binary to the slot and the complete
+synthetic store suite passed (`PASS`, exit code 0). It took longer than on the
+development machine but completed; this is not a live-service test. `strace`
+was denied by the shared host's ptrace policy and was not needed. The
+current amd64 application cross-build also passed a no-network Linux
+container smoke check (`serve -h`). The owner also copied it to the slot and
+confirmed the same help output; exit code 2 is the current CLI's expected
+help handling. This checks execution only and did not start a server, load
+configuration, or contact services. Do not expose the current loopback UI.
+The owner reports `loginctl show-user "$USER" -p Linger` returned `Linger=yes`
+and `systemctl --user show-environment` succeeded. This does not yet verify a
+service stays active after an SSH disconnect or slot restart. The temporary
+`marmalade-linger-check.service` was active after disconnecting and reconnecting
+over SSH, confirming user services survive logout. The owner then confirmed
+the temporary unit is `inactive`. The slot has not been restarted.
+CGO-disabled
 Linux application and store-test binaries were cross-built for amd64 and arm64
 in the session workspace. The amd64 binaries ran against synthetic data in a
-network-disabled Linux container; neither architecture has been tested on the
-slot, and the arm64 binaries have only been cross-compiled.
+network-disabled Linux container; fresh application and store-test binaries
+were built for both architectures on 2026-12-31, and the fresh amd64 store
+test passed with synthetic data in a network-disabled Linux container. The
+four binaries have no dynamic interpreter; neither architecture has been
+tested on the slot.
+
+**Ultra support response 2026-12-31:** Ultra permits Marmalade as a private,
+non-commercial application for a small number of family members, provided it
+always requires login, stays within the Fair Usage Policy, lives under the
+home directory, uses no root/`sudo`/Docker, and listens on a port assigned to
+the service. Ultra does not support configuring or troubleshooting custom
+applications or Nginx rules; its generic software guide is the reference, and
+the owner can edit the home-directory proxy configuration. Support explicitly
+warned that the servers are shared and a local listener must not be treated as
+private. It referred HSTS and Unix-domain-socket questions to the community.
+This confirms policy permission, not the actual proxy behavior or a port
+assignment for Marmalade. The linked assigned-ports guide clarifies that
+`app-ports free` lists unallocated ports usable by custom apps; recheck
+40414 in that output immediately before use. The generic Nginx example uses
+`proxy_pass http://127.0.0.1:PORT` without a URI suffix and sets
+`X-Forwarded-Host`, but not `Host` or Marmalade's required
+`X-Marmalade-Client-IP`. Marmalade checks `Host` directly and requires the
+client-IP header only for per-IP login throttling, so the owner's route config
+must explicitly set both headers; neither header is authentication. Still to
+verify: actual hostname/path, path and `Host` behavior, header overwrite and
+which address `$remote_addr` represents; HSTS; optional UDS support and
+permissions; outbound API reachability; and resource use under the slot's
+limits. See Ultra's [generic software guide](https://docs.ultra.cc/unofficial-application-installers/generic-software-installation)
+and [assigned-ports guide](https://docs.ultra.cc/unofficial-ssh-utilities/assigned-ports-command).
 
 #### 5.2 Access model options (choose and record)
 
@@ -1125,32 +1183,43 @@ slot, and the arm64 binaries have only been cross-compiled.
 | **C. Private network only** | Install and join a VPN on each device | Smallest exposure but highest family friction; feasibility on a shared slot is unverified. |
 | **D. Move to a small VPS or home server** | Same as A or C | Only if the slot fails 5.1; then add Docker/IaC (Terraform/Ansible) as a later task. |
 
-Default plan: **A**, with **B** if the owner wants a second layer. Revisit if
-the slot shows other users can reach loopback ports or the proxy path cannot be
-protected adequately.
+**Owner decision 2026-12-31:** choose **A**, HTTPS through Ultra's Nginx
+behind individual Marmalade logins, without an additional Nginx basic-auth
+prompt. Treat the HTTPS route as public and the loopback listener as reachable
+by other slot users. Backend account authentication is mandatory regardless
+of those network boundaries. The code review is complete; verify the live
+proxy, headers and TLS on Ultra before family access.
 
 #### 5.3 Application changes needed to run behind the proxy
 
-The current server is intentionally loopback-only. Facts from the code today:
-it listens only on `127.0.0.1`, requires a loopback remote address, an exact
-`Host`, and an `Origin` of `http://<that host>`; cookies are `HttpOnly` and
-`SameSite=Strict` but not `Secure`; serving is at `/` with absolute
-`/api/...` paths; passwords are unsalted SHA-256 hashes held in memory with a
-**global** five-failure lockout; and a single shared agent session serves every
-signed-in browser. Those are not acceptable for the household beta.
+The server still binds only to `127.0.0.1`; that is a network restriction,
+never authentication. It requires an exact `Host` and `Origin`, and every
+sensitive household API operation checks the server-side account session
+before processing the request, including requests that arrive directly from
+loopback. Login has a short-lived, single-use CSRF token; authenticated
+state-changing requests use a session-bound CSRF token. Configured proxy mode
+requires an exact HTTPS origin, supports a base path, and sets Secure,
+HttpOnly, SameSite=Strict cookies scoped to the household path. Proxy metadata
+is not authorization; `X-Marmalade-Client-IP` is used only for IP-based login
+throttling and must be overwritten by Nginx. The unit remains uninstalled, and
+the actual Ultra route, forwarded-header behavior, TLS and HSTS are unverified.
 
 **Started:** the family prototype now hashes its in-memory passwords
 with salted bcrypt and rejects passwords longer than bcrypt's 72-byte limit.
 The state database also has persistent household accounts and owner commands
 to add, reset, disable, enable, revoke, and list them. Stored-account session
 checks are wired into the experimental `serve --household-loopback` mode;
-the default loopback admin login remains unchanged. All household
-deployment gates below remain open.
+the default loopback admin login remains unchanged. Household deployment
+gates remain open where noted below.
 The prototype now shares one in-process conversation between an account's
-active sessions, serializes its chats and resets, and clears that account's
-stored family history without deleting another account's history. The latest
-100 saved exchanges are displayed only to their account after sign-in, but are
-not yet restored into the model's context.
+active sessions, serializes sign-ins, chats and resets per account even across
+session expiry, and clears that account's stored family history without
+deleting another account's history. The latest 100 saved exchanges are
+displayed only to their account after sign-in; up to the latest eight are
+restored into that account's model context when history is enabled.
+The owner can read chats through database or backup access, but there is no
+owner history browser. Deletion does not erase existing backups or information
+already sent to the model provider; tell family members before inviting them.
 An account-aware series-dispatch claim now checks the current credential
 version and requester label inside the existing database transaction, including
 label collisions. A prototype helper derives the requester from the signed-in
@@ -1169,90 +1238,102 @@ A separate loopback-only prototype now connects that registry to account-bound
 proposal and confirmation handling. It resolves exact title and year, derives
 the requester from the session before tagging, and checks the account again
 inside the durable dispatch claim. Fake-Sonarr tests cover account isolation,
-spoofed requesters, replay and one-confirmation adds. The separate loopback mode
-serves only the household interface and is not safe for public access; the full set of household
-read questions and the remaining deployment safeguards below remain open.
+spoofed requesters, replay and one-confirmation adds. Direct and synthetic HTTPS
+reverse-proxy integration tests verify that unauthenticated requests to
+history, chat, confirmation, reset and logout are rejected. These tests do not
+verify Ultra's live proxy or shared-slot network isolation.
 Stored-account prototypes now enforce account-scoped login lockouts, a shared
 32-turn in-process concurrency cap, and 100 messages per account per UTC day
 in SQLite. Counts survive restart and are pruned after seven days. Per-IP
-limiting is implemented in the prototype, but deployment depends on verifying
-the trusted-proxy client address and isolation.
+limiting is implemented in the prototype. The proxy-provided client address
+affects throttling only; it is never used to authenticate or authorize.
+Owner account creation, reset, enable/disable, session revocation and listing
+are recorded in an append-only SQLite administrator audit table. Account
+mutations and their audit records are committed atomically.
 The owner's process logs warn at 80% of the monthly model budget for settled
 spending and separately for spending plus unsettled reservations. This is not a
 phone notification. Budget-denied and other model failures have separate,
 plain-language household messages.
 The prototype has larger touch targets and a distinct confirmation card; a
-local narrow-viewport browser check exercised sign-in and an interrupted
-confirmation with synthetic responses. Real-phone checks remain open.
+local browser check exercised sign-in and synthetic accepted, already present,
+not-added, expired-session, server-error, interrupted and unknown confirmations.
+Uncertain results say not to retry, including when a session expires during a
+dispatch. Real-phone checks remain open.
 
-- [ ] **Public origin and proxy trust.** Configure one exact public HTTPS origin.
-  Check `Host`/`Origin`/CSRF against it, and trust forwarded headers only from
-  the local proxy. Add `Secure` cookies (and `__Host-` if served from `/`), HSTS
-  at the proxy, and keep the strict CSP. Support a base path (for example
-  `/marmalade/`) or a dedicated path rewrite so absolute asset and API paths
-  work. Note that apps on the same Ultra hostname share an **origin**; scope
-  cookies to the base path and treat other same-origin apps as trusted only if
-  the owner controls them.
-- [ ] **Individual logins.** Replace the single password with named household
-  accounts: salted, slow password hashing (argon2id or bcrypt) in SQLite,
-  owner-managed commands to add, reset, disable and list users, minimum length,
-  server-side sessions that can be revoked, session expiry, and logout everywhere.
-  Do not reuse Jellyfin credentials as authorization. Prefer a simple invite flow
-  (the owner generates a one-time password shown once) over self-service.
-- [ ] **Rate limiting.** Per-account and per-IP limits with delays, replacing the
-  global lockout that would let a stranger lock the family out. Remember the
-  client IP is the proxy's unless forwarded headers are trusted correctly.
-- [ ] **Per-user conversations.** Create an isolated agent session and history per
+- [ ] **Public origin and proxy trust.** Code support is implemented for one
+  exact HTTPS origin, origin/host checks, a configured base path, Secure
+  cookies, and strict CSP. The route and TLS are tested only with a synthetic
+  HTTPS proxy. Verify Ultra Nginx path preservation, that it overwrites the
+  IP-throttling header, HSTS, and same-origin app interactions before exposure.
+  Apps on the same Ultra hostname share an origin; cookies are scoped to the
+  household path, but the live route still needs review.
+- [x] **Individual logins.** Named accounts use bcrypt hashes in SQLite;
+  owner commands add, reset, disable, enable, revoke sessions and list
+  accounts. Server-side sessions are revocable and expiring. Generated
+  passwords are shown once and not stored in plaintext.
+- [x] **Rate limiting.** Per-account lockouts, per-IP login throttling, a
+  shared in-process concurrency cap and a per-account daily message limit are
+  implemented. The proxy IP header affects throttling only; its live Nginx
+  overwrite behavior remains unverified.
+- [x] **Per-user conversations.** Create an isolated agent session and history per
   account (reuse the useful session map, limits and tests from the family
   prototype rather than building a separate family product). Prove two users
   chatting at once never see each other's context, answers, proposals, or
   history. Add "clear my history" and a retention decision for owner access.
-- [ ] **Requester from the session.** The authenticated account name replaces the
+- [x] **Requester from the session.** The authenticated account name replaces the
   Phase 4 "Who's asking?" choice and drives the Sonarr tag and audit record. A
   user cannot request on another's behalf.
-- [ ] **Spend and abuse limits.** Keep the monthly OpenAI budget, add a per-user
+- [x] **Spend and abuse limits.** Keep the monthly OpenAI budget, add a per-user
   daily message cap and a global concurrent-turn cap, clear budget-exhausted and
   provider-outage messages, and an alert before the monthly limit is hit.
-- [ ] **Kill switch and read-only mode.** A documented, tested owner action that
-  stops new additions immediately without a redeploy (the existing
-  `--disable-live-series-add` plus a faster runtime or file-based switch), and
-  a mode where the chat answers questions but never adds.
-- [ ] **Messages for people, not engineers.** Rewrite family-facing errors for
-  storage gate blocks, series already in Sonarr, unknown outcomes ("check Sonarr
-  or ask the owner; do not try again"), budget, and outages. Keep paths, IDs and
-  keys out.
+- [x] **Kill switch and read-only mode.** `marmalade additions --disable`
+  pauses additions immediately and stays on after restarts (previously a restart
+  undid it); `--enable` plus a restart resumes. `serve --disable-live-series-add`
+  is the read-only mode. Tested synthetically, including in the container run;
+  the slot drill is in stage 2.
+- [x] **Messages for people, not engineers.** Sign-in, limit, save, delete and
+  confirmation errors are plain language. A confirmation rejected before
+  anything is sent now says nothing was added; uncertain results still say not
+  to retry.
 - [ ] **Mobile-friendly chat** on current iOS Safari and Android Chrome, readable
-  confirmation card, large tap targets, and accessible labels.
+  confirmation card, large tap targets, and accessible labels. Password-manager
+  sign-in form, busy indicator, delete confirmation and phone-typeable
+  passwords are in; checked at a 390 px browser width. Real phones remain.
+- [x] **Backend authentication, CSRF and owner audit.** Sensitive APIs reject
+  requests without a valid account session regardless of loopback origin.
+  Login and authenticated state-changing requests require CSRF tokens.
+  Account-management operations append persistent audit events atomically
+  with account mutations. The default household page does not expose upstream
+  application API keys.
+
+**Fixed 2027-01-01:** the sign-in token was single-use, so one mistyped password
+blocked every retry until the page was reloaded. It is now a signed token that
+expires after an hour.
 
 #### 5.4 Packaging, deployment and state migration
 
-- [ ] Build `GOOS=linux GOARCH=<slot arch> CGO_ENABLED=0` binaries in CI (GitHub
-  Actions, optionally GoReleaser) with a checksum; deploy by copying a versioned
-  directory and switching a `current` symlink so rollback is one command.
-- [ ] Store secrets in a mode-600 environment file in the slot home, read by the
-  systemd unit; never in the repository, logs, shell history, or chat. The
-  repository `.env.example` lists variable names only.
-- [ ] systemd user unit with restart-on-failure, bounded logs and log rotation
-  (output to a file path as in Ultra's example), and no verbose request or
-  prompt logging.
-- [ ] **State migration.** The default series-add gate binds a fingerprint of the
-  configured Sonarr endpoint. Moving from the PC (`http://…` to the PC-visible
-  Sonarr URL) to the slot's loopback URL will change it, and the existing store
-  intentionally refuses a different endpoint. Do **not** edit the database by
-  hand. Options: start a fresh `state.sqlite` on the slot (losing local attempt
-  history; acceptable if the PC database has no in-flight or unknown series
-  attempts, which should be checked first), or implement a reviewed, explicit
-  "rebind endpoint" operator command. Carry the `budget.sqlite` ledger across so
-  the spending record continues, copied with both databases quiesced. Run one
-  Marmalade instance per Sonarr and per database; stop the PC instance before
-  starting the slot instance.
-- [ ] **Backups.** Scheduled SQLite-safe backups (online backup or
-  `VACUUM INTO`, including WAL state) of `state.sqlite` and `budget.sqlite` with
-  retention, plus a documented, practiced restore. Backups contain history and
-  audit data and must be protected like the databases.
-- [ ] **Upgrades and rollback.** Append-only migrations only; back up before an
-  upgrade; older binaries refuse newer databases, so rollback means restoring the
-  backup with the old binary.
+- [x] **Deploy kit.** `deploy/ultra/package.ps1` builds a checksummed Linux
+  package from the working tree; `install.sh` puts it in a versioned directory
+  with a `current` symlink and starts nothing. CI also builds an amd64 binary.
+- [x] **Settings and units.** Secrets live in a mode-600
+  `~/.config/marmalade/server.env`. The user unit restarts on failure, starts
+  read-only, appends to a log file and uses the default database paths. Log
+  rotation is not set up; check its size monthly.
+- [x] **State migration decision.** The slot starts with a fresh
+  `state.sqlite`, so the endpoint binding needs no rebind command. Resolve any
+  unknown addition on the PC first, optionally carry `budget.sqlite`, and run
+  one instance per Sonarr. Losing PC chat and attempt history is accepted.
+- [ ] **Backups.** `marmalade backup` takes integrity-checked `VACUUM INTO`
+  snapshots; a daily timer keeps 30 days. A synthetic restore passed. Enable the
+  timer and check a restore on the slot.
+- [x] **Upgrades and rollback.** Migrations are append-only; the runbook takes a
+  backup before an update, because older binaries refuse newer databases.
+
+The [runbook](docs/household-runbook.md) has the commands. In a disposable
+container, the package installed, passed `verify.sh` behind real Nginx with TLS
+using `deploy/ultra/nginx-marmalade.conf`, kept the pause across a restart and
+produced a backup. This does not prove Ultra's front end, systemd or phones.
+
 - [ ] Optional: reuse `watch` and ntfy on the slot for "Marmalade is down" and
   low-disk alerts. Run one watcher per state database.
 
@@ -1286,14 +1367,41 @@ Tests and drills before step 3 (synthetic or disposable data unless noted):
   and a focused security/privacy review of the public login, the proxy trust,
   and the same-origin risk from 5.3.
 
+Synthetic household drills now cover a failed history save, a pending proposal
+across restart, and unknown Sonarr outcomes from a service error or interrupted
+slow request; a new confirmation does not dispatch a duplicate. `go vet
+./...`, `go test ./...`, and `go test -race ./...` in an isolated `golang:1.26`
+container passed. The race-test copy was built from Git-listed files while
+excluding `.env` files.
+
+An independent security review of the current household backend authentication,
+authorization, CSRF, session, proxy handling, and admin audit changes found no
+vulnerabilities. It did not access live services or verify Ultra's Nginx
+configuration, HTTPS route, forwarded-header behavior, or isolation from other
+slot users. It is not approval for family access; the real proxy, slot and
+rollout checks remain open.
+
+A second review on 2027-01-01 of the deploy kit and later changes found one
+medium issue: while Marmalade was stopped, another slot user could take its
+loopback port and Nginx would publish their sign-in page. Fixed by requiring a
+TLS certificate on the published listener that Nginx verifies; an impostor on
+the port got a `502` in the container test. The same applies to loopback
+service URLs, so the slot configuration uses the services' HTTPS addresses.
+The reviewer re-checked the fix by reading it and found it closes the issue with
+no new vulnerability; Ultra's own Nginx still needs the runbook's impostor
+check.
+
 #### 5.6 Operating the beta
 
-- [ ] A one-page owner runbook: start, stop, update, back up, restore, rotate
+- [x] A one-page owner runbook: start, stop, update, back up, restore, rotate
   secrets, reset a family password, revoke sessions, disable additions, and
   reconcile an unknown add (check Sonarr first; use the reviewed
   `marmalade additions --confirm` command, never edit the database).
-- [ ] A short family guide: how to sign in, how to ask for a show, what the
+  *Status: [docs/household-runbook.md](docs/household-runbook.md); its commands
+  have not been run on the slot.*
+- [x] A short family guide: how to sign in, how to ask for a show, what the
   confirmation means, what "unknown" or "storage low" means, and who to tell.
+  *Status: [docs/family-guide.md](docs/family-guide.md).*
 - [ ] Review monthly: OpenAI spend, storage, failed or unknown additions, and
   whether the per-person usage report (4.C) is worth turning into a limit.
 
@@ -1366,9 +1474,8 @@ Portfolio checklist: private repo → history/secret review → public; mock-sta
 3. If desired, is optional Jellyseerr/Seerr installed or available as an app?
 4. Which household members need the chat, and on what devices (phones, TVs, laptops)?
 5. Which OpenAI model do you want to start evaluating? Configure it by name rather than hard-coding it, and verify availability when implementing.
-6. Should household members use individual logins or a shared account? Either
-   can use the same reviewed actions; document the privacy and attribution
-   tradeoffs before deployment.
+6. Household logins: individual accounts are chosen for privacy, attribution,
+   session revocation and per-person limits.
 7. Which quality profiles, destinations, monitoring defaults, and search
    behavior should be shown for each requested series, movie, or episode?
    (Series defaults are decided: Any profile, destination 1, regular seasons,
@@ -1381,22 +1488,24 @@ Portfolio checklist: private repo → history/secret review → public; mock-sta
 10. Per-person usage: measure share of library, share of quota, or a per-person
     allowance? Warn only, or block? Is the owner exempt? Deletion by chat stays
     out of scope unless separately approved.
-11. Phase 5 access: HTTPS login only, plus an Nginx basic-auth layer, or private
-    network? Individual logins for everyone, including children?
+11. Phase 5 access: the owner chose HTTPS behind individual Marmalade logins
+    (option A); actual proxy isolation and slot support remain unverified.
 12. Should "memory" also mean RAM or process limits on the Ultra slot? This plan
     assumes storage; RAM is a Phase 5 operations check.
 
 ## 13. Immediate next steps
 
-1. **Phase 4.A:** the 3% gate is built and can read the Ultra account quota;
-   install the quota API script and confirm the startup percentage.
-2. **Phase 4.B:** done; set `MARMALADE_HOUSEHOLD_NAMES` to turn it on.
+1. **Phase 4.A:** the configured quota API matches the dashboard to rounding
+   locally (7.8% versus 7.82%) and returned HTTP 200 with 7.80% free from the
+   Ultra slot.
+2. **Phase 4.B:** requester tagging is built. The admin interface uses the
+   optional `MARMALADE_HOUSEHOLD_NAMES`; household chat uses the signed-in name.
 3. **Phase 4.D:** shared gates and calls are in place; finish the adapter
    pipeline when Radarr starts. Do not build Radarr yet.
-4. **Phase 5.1:** run the Ultra slot checklist, then choose the access model
-   (default: HTTPS behind Marmalade logins, optionally with Nginx basic auth).
-5. **Phase 5.3-5.5:** build individual logins, per-user sessions, proxy/HTTPS
-   support, packaging, backups, and the staged rollout.
+4. **Phase 5, next:** the owner installs the prepared package on the slot and
+   runs `verify.sh`, following [the runbook](docs/household-runbook.md).
+5. **Phase 5.5:** read-only stage, then owner additions, real-phone checks,
+   restore and pause drills, and only then the first family account.
 6. Phase 3 episode-refresh gates, existing-series episode requests, metadata
    refresh scopes, per-person usage limits (4.C), and Radarr remain later, in
    that order of priority, and do not block the series beta.

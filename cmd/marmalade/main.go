@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -52,6 +53,10 @@ func run(args []string) int {
 
 type options struct {
 	configPath, budgetPath, statePath string
+	backupDir, backupRoot             string
+	backupRetention                   int
+	publicOrigin, basePath            string
+	tlsCert, tlsKey                   string
 	port                              int
 
 	reconcileID int64
@@ -70,6 +75,7 @@ type options struct {
 	confirmLiveSeries  bool
 	liveSeriesTVDBID   int
 	disableLiveSeries  bool
+	resumeSeries       bool
 	householdLoopback  bool
 
 	interval, stallAfter     time.Duration
@@ -83,7 +89,7 @@ type options struct {
 	listUsers                                               bool
 }
 
-var commands = []string{"check", "audit", "chat", "serve", "watch", "budget", "eval", "additions", "users"}
+var commands = []string{"check", "audit", "chat", "serve", "watch", "budget", "eval", "additions", "users", "backup"}
 
 func parseOptions(command string, args []string, errOut io.Writer) (options, bool) {
 	var o options
@@ -93,13 +99,19 @@ func parseOptions(command string, args []string, errOut io.Writer) (options, boo
 	flags.StringVar(&o.configPath, "config", "", "optional YAML configuration path")
 	flags.BoolVar(&o.trace, "trace", false, "write privacy-bounded local trace spans to stderr")
 	switch command {
+	case "backup":
+		flags.StringVar(&o.statePath, "state-db", "", "state database path (default: user configuration directory)")
+		flags.StringVar(&o.budgetPath, "budget-db", "", "budget database path (default: user configuration directory)")
+		flags.StringVar(&o.backupDir, "output", "", "new private backup directory")
+		flags.StringVar(&o.backupRoot, "output-root", "", "private root for timestamped backups")
+		flags.IntVar(&o.backupRetention, "retention-days", 30, "delete completed timestamped backups older than this many days (1-3650)")
 	case "users":
 		flags.StringVar(&o.statePath, "state-db", "", "state database path (default: user configuration directory)")
 		flags.StringVar(&o.addUser, "add", "", "add a household account by name")
 		flags.StringVar(&o.resetUser, "reset", "", "reset a household account password")
 		flags.StringVar(&o.disableUser, "disable", "", "disable a household account")
 		flags.StringVar(&o.enableUser, "enable", "", "enable a household account")
-		flags.StringVar(&o.revokeUser, "revoke", "", "advance the stored account session version (login not yet wired)")
+		flags.StringVar(&o.revokeUser, "revoke", "", "sign a household account out everywhere")
 		flags.BoolVar(&o.listUsers, "list", false, "list household accounts")
 	case "eval":
 		flags.BoolVar(&o.live, "live", false, "send synthetic scenarios to the configured OpenAI model (costs money)")
@@ -110,7 +122,8 @@ func parseOptions(command string, args []string, errOut io.Writer) (options, boo
 	case "additions":
 		flags.StringVar(&o.statePath, "state-db", "", "history database path (default: user configuration directory)")
 		flags.BoolVar(&o.confirm, "confirm", false, "record what Sonarr lists and unblock series additions")
-		flags.BoolVar(&o.disableLiveSeries, "disable", false, "stop live additions and other live actions")
+		flags.BoolVar(&o.disableLiveSeries, "disable", false, "pause series additions, including after restarts")
+		flags.BoolVar(&o.resumeSeries, "enable", false, "remove the pause (restart Marmalade to resume)")
 	case "audit":
 		flags.BoolVar(&o.jsonOutput, "json", false, "write a JSON report")
 	case "chat", "serve":
@@ -118,6 +131,10 @@ func parseOptions(command string, args []string, errOut io.Writer) (options, boo
 		flags.StringVar(&o.statePath, "state-db", "", "history database path (default: user configuration directory)")
 		if command == "serve" {
 			flags.IntVar(&o.port, "port", 8787, "loopback web chat port")
+			flags.StringVar(&o.publicOrigin, "public-origin", "", "exact HTTPS origin for the household proxy")
+			flags.StringVar(&o.basePath, "base-path", "", "public household URL path prefix")
+			flags.StringVar(&o.tlsCert, "tls-cert", "", "household listener certificate the HTTPS proxy pins")
+			flags.StringVar(&o.tlsKey, "tls-key", "", "private key for --tls-cert")
 			flags.StringVar(&o.metricsAddr, "metrics-addr", "", "optional numeric loopback address for chat metrics")
 			flags.BoolVar(&o.enableLiveActions, "enable-live-actions", false, "enable exact-target live dispatch for this serve process")
 			flags.BoolVar(&o.confirmLiveActions, "confirm-live-actions", false, "confirm the exact-target live dispatch authorization")
@@ -190,12 +207,30 @@ func (w *synchronizedWriter) Write(p []byte) (int, error) {
 
 func runIO(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) (exitCode int) {
 	if len(args) == 0 || !slices.Contains(commands, args[0]) {
-		report(errOut, "Usage: marmalade check|audit|chat|serve|watch|budget|eval|additions|users [options]")
+		report(errOut, "Usage: marmalade check|audit|chat|serve|watch|budget|eval|additions|users|backup [options]")
 		return 2
 	}
 	command := args[0]
 	o, ok := parseOptions(command, args[1:], errOut)
 	if !ok {
+		return 2
+	}
+	if command == "serve" && (o.publicOrigin != "" || o.basePath != "") && !o.householdLoopback {
+		report(errOut, "--public-origin and --base-path require --household-loopback.")
+		return 2
+	}
+	if command == "serve" && o.basePath != "" && o.publicOrigin == "" {
+		report(errOut, "--base-path requires --public-origin.")
+		return 2
+	}
+	if command == "serve" && ((o.tlsCert == "") != (o.tlsKey == "") || (o.tlsCert != "" && !o.householdLoopback)) {
+		report(errOut, "--tls-cert and --tls-key go together and require --household-loopback.")
+		return 2
+	}
+	// Without it, another user on a shared host could take the port while
+	// Marmalade is down and the proxy would publish their sign-in page.
+	if command == "serve" && o.publicOrigin != "" && o.tlsCert == "" {
+		report(errOut, "--public-origin requires --tls-cert and --tls-key so the proxy can recognize Marmalade.")
 		return 2
 	}
 	commandID, err := obs.NewID()
@@ -243,12 +278,15 @@ func runIO(ctx context.Context, args []string, in io.Reader, out, errOut io.Writ
 	if command == "users" {
 		return runUsers(ctx, o, out, errOut)
 	}
-	if command == "additions" && o.disableLiveSeries {
-		if o.confirm {
-			report(errOut, "Use --disable and --confirm separately.")
+	if command == "backup" {
+		return runBackup(ctx, o, out, errOut)
+	}
+	if command == "additions" && (o.disableLiveSeries || o.resumeSeries) {
+		if o.confirm || (o.disableLiveSeries && o.resumeSeries) {
+			report(errOut, "Use only one of --disable, --enable and --confirm.")
 			return 2
 		}
-		return disableLiveActions(ctx, o, out, errOut)
+		return setSeriesPause(ctx, o, out, errOut)
 	}
 	cfg, err := config.Load(o.configPath, os.LookupEnv)
 	if err != nil {
@@ -572,7 +610,16 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 		}
 	}
 	var serveHandler http.Handler = handler
+	var backendTLS *tls.Config
 	if o.householdLoopback {
+		if o.tlsCert != "" {
+			certificate, err := tls.LoadX509KeyPair(o.tlsCert, o.tlsKey)
+			if err != nil {
+				report(errOut, "Could not load the household listener certificate:", err)
+				return 1
+			}
+			backendTLS = &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12}
+		}
 		libraryClient, clientErr := jellyfin.New(cfg.Jellyfin, httpClient)
 		if clientErr != nil {
 			report(errOut, "Could not initialize household library client:", clientErr)
@@ -593,11 +640,18 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 			report(errOut, "Could not initialize household chat:", familyErr)
 			return 1
 		}
+		if o.publicOrigin != "" {
+			if err := familyHandler.ConfigureHTTPSProxy(o.publicOrigin, o.basePath); err != nil {
+				report(errOut, "Could not configure household HTTPS origin:", err)
+				return 1
+			}
+		}
 		serveHandler = familyHandler
 	}
 	serveCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	server := newChatHTTPServer(serveCtx, serveHandler)
+	server.TLSConfig = backendTLS
 	metricsErrors := make(chan error, 1)
 	if metrics != nil {
 		metricsListener, err := net.Listen("tcp", o.metricsAddr)
@@ -619,7 +673,11 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 	}
 	address := fmt.Sprintf("Local-only admin chat: http://%s", listener.Addr())
 	if o.householdLoopback {
-		address = fmt.Sprintf("Experimental loopback household chat: http://%s/family", listener.Addr())
+		scheme := "http"
+		if backendTLS != nil {
+			scheme = "https"
+		}
+		address = fmt.Sprintf("Experimental loopback household chat: %s://%s/family", scheme, listener.Addr())
 	}
 	if _, err := fmt.Fprintf(out, "%s (press Ctrl+C to stop)\n", address); err != nil {
 		report(errOut, "Could not write chat address:", err)
@@ -633,6 +691,9 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 			report(errOut, "Could not enable default series additions:", err)
 			return 1
 		}
+		if paused, err := state.SeriesAddsPaused(ctx); err == nil && paused {
+			report(errOut, "Series additions are paused by the owner. To resume, run additions --enable and restart.")
+		}
 	} else if o.enableLiveSeries {
 		if err := state.EnableLiveSeriesTarget(ctx, o.liveSeriesTVDBID, seriesEndpointRef, time.Now()); err != nil {
 			report(errOut, "Could not enable live series rollout:", err)
@@ -643,7 +704,12 @@ func runChat(ctx context.Context, command string, cfg config.Config, httpClient 
 	go func() {
 		shutdownResult <- stopChatOnCancel(serveCtx, server)
 	}()
-	serveErr := server.Serve(listener)
+	var serveErr error
+	if backendTLS != nil {
+		serveErr = server.ServeTLS(listener, "", "")
+	} else {
+		serveErr = server.Serve(listener)
+	}
 	cancel()
 	shutdownErr := <-shutdownResult
 	select {

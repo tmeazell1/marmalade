@@ -74,6 +74,44 @@ func TestAgentPreservesBudgetLimitWithoutLeakingDetails(t *testing.T) {
 	}
 }
 
+func TestRestoreHistoryIsBoundedRedactedAndRequiresFreshSession(t *testing.T) {
+	model := &fakeModel{responses: []Message{{Role: "assistant", Content: "Answer"}}}
+	a, err := New(model, &fakeRegistry{}, Limits{MaxToolRounds: 1, MaxCallsPerRound: 1, MaxOutputTokens: 200})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := a.NewSession()
+	var history []Exchange
+	for i := 0; i < 10; i++ {
+		history = append(history, Exchange{Question: fmt.Sprintf("question-%d fake-secret", i), Answer: "answer"})
+	}
+	if err := session.RestoreHistory(context.Background(), history); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.Ask(context.Background(), tools.Admin, "follow up"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(model.requests[0].Messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if strings.Contains(text, "question-0") || strings.Contains(text, "question-1") ||
+		strings.Contains(text, "fake-secret") || !strings.Contains(text, "question-2") ||
+		!strings.Contains(text, "question-9") {
+		t.Fatalf("incorrect restored context: %s", text)
+	}
+	if err := session.RestoreHistory(context.Background(), history); err == nil {
+		t.Fatal("restored history into an active conversation")
+	}
+	if err := a.NewSession().RestoreHistory(context.Background(), []Exchange{{Question: "valid", Answer: ""}}); err == nil {
+		t.Fatal("accepted invalid stored history")
+	}
+	if err := a.NewSession().RestoreHistory(context.Background(), []Exchange{{Question: strings.Repeat("[REDACTED]", 500), Answer: "answer"}}); err != nil {
+		t.Fatalf("rejected a valid expanded redaction: %v", err)
+	}
+}
+
 func TestHouseholdAgentRequestsConfirmationWithoutExposingServiceDetails(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {

@@ -3,6 +3,10 @@ package chat
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"html/template"
@@ -11,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,7 +36,12 @@ type familyMessageStore interface {
 	ConsumeHouseholdMessage(context.Context, store.HouseholdActionPrincipal, time.Time, int) (bool, error)
 }
 
-const familyDailyMessageLimit = 100
+const (
+	familyDailyMessageLimit = 100
+	familyLoginCSRFLifetime = time.Hour
+	familySignInFailed      = "Marmalade couldn't sign you in. Try again, or tell the owner."
+	familyDeleteFailed      = "Couldn't delete the conversation. Try again, or tell the owner."
+)
 
 type familySessionEntry struct {
 	mu           sync.Mutex
@@ -52,18 +62,21 @@ type FamilyWeb struct {
 	redact   func(string) string
 	days     int
 
-	mu         sync.Mutex
-	sessions   map[string]*familySessionEntry
-	expires    map[string]time.Time
-	started    bool
-	proxied    bool
-	origin     string
-	publicHost string
-	basePath   string
+	accountMu    sync.Mutex
+	accountLocks map[string]*sync.Mutex
+	mu           sync.Mutex
+	sessions     map[string]*familySessionEntry
+	expires      map[string]time.Time
+	started      bool
+	proxied      bool
+	origin       string
+	publicHost   string
+	basePath     string
+	restore      bool
 }
 
-// ConfigureHTTPSProxy must be called before serving and requires the proxy to overwrite
-// X-Marmalade-Client-IP with exactly one client address on every request.
+// ConfigureHTTPSProxy must be called before serving. Client identity continues
+// to come from a valid Marmalade account session, never from proxy metadata.
 func (w *FamilyWeb) ConfigureHTTPSProxy(origin, basePath string) error {
 	u, err := url.Parse(origin)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.Hostname() == "" || u.User != nil ||
@@ -83,7 +96,7 @@ func (w *FamilyWeb) ConfigureHTTPSProxy(origin, basePath string) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.started || w.proxied || w.series == nil || w.messages == nil {
+	if w.started || w.proxied {
 		return fmt.Errorf("HTTPS proxy must be configured once before household chat starts")
 	}
 	w.proxied, w.publicHost, w.origin, w.basePath = true, u.Host, "https://"+u.Host, basePath
@@ -146,6 +159,7 @@ func NewFamilyWebWithHouseholdMedia(addr net.Addr, state *store.Store, familyAge
 	}
 	web.series = series
 	web.messages = state
+	web.restore = true
 	return web, nil
 }
 
@@ -184,8 +198,21 @@ func newFamilyWebWithAuth(addr net.Addr, auth *familyAuth, factory func(string) 
 	return &FamilyWeb{
 		host: addr.String(), token: token, page: page, auth: auth,
 		factory: factory, store: store, redact: redact, days: days,
-		sessions: map[string]*familySessionEntry{}, expires: map[string]time.Time{},
+		accountLocks: map[string]*sync.Mutex{}, sessions: map[string]*familySessionEntry{}, expires: map[string]time.Time{},
 	}, nil
+}
+
+func (w *FamilyWeb) lockAccount(userID string) func() {
+	// Keep the lock across session expiry so a new login cannot race a reset.
+	w.accountMu.Lock()
+	lock := w.accountLocks[userID]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		w.accountLocks[userID] = lock
+	}
+	w.accountMu.Unlock()
+	lock.Lock()
+	return lock.Unlock
 }
 
 func (w *FamilyWeb) ServeHTTP(out http.ResponseWriter, req *http.Request) {
@@ -219,22 +246,47 @@ func (w *FamilyWeb) ServeHTTP(out http.ResponseWriter, req *http.Request) {
 		}
 		requestPath = strings.TrimPrefix(requestPath, basePath)
 	}
+	nonce, err := randomToken()
+	if err != nil {
+		http.Error(out, "Could not render family chat", http.StatusServiceUnavailable)
+		return
+	}
 	out.Header().Set("Cache-Control", "no-store")
 	out.Header().Set("X-Content-Type-Options", "nosniff")
 	out.Header().Set("Referrer-Policy", "no-referrer")
-	out.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-"+w.token+"'; style-src 'nonce-"+w.token+"'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+	out.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-"+nonce+"'; style-src 'nonce-"+nonce+"'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+	if proxied && req.Method == http.MethodGet && requestPath == "/" {
+		http.Redirect(out, req, basePath+"/family", http.StatusSeeOther)
+		return
+	}
 	if req.Method == http.MethodGet && requestPath == "/family" {
 		name := "family-login"
-		if _, ok := w.auth.principal(req); ok {
+		csrfToken := ""
+		if principal, ok := w.auth.principal(req); ok {
 			name = "family-chat"
+			cookie, err := req.Cookie(familyCookie)
+			if err != nil {
+				writeJSON(out, http.StatusUnauthorized, map[string]string{"error": "sign in required"})
+				return
+			}
+			if current, valid := w.auth.principalToken(cookie.Value); valid && current.userID == principal.userID {
+				csrfToken = w.sessionCSRF(cookie.Value)
+			} else {
+				writeJSON(out, http.StatusUnauthorized, map[string]string{"error": "sign in required"})
+				return
+			}
+		} else {
+			csrfToken = w.newLoginCSRF()
 		}
 		var page bytes.Buffer
 		if err := w.page.ExecuteTemplate(&page, name, struct {
 			Token          string
+			CSRF           string
 			HouseholdMedia bool
 			AllowAdd       bool
 			BasePath       string
-		}{w.token, w.series != nil, w.series != nil && w.series.defaultSeriesAdds, basePath}); err != nil {
+			RestoreHistory bool
+		}{nonce, csrfToken, w.series != nil, w.series != nil && w.series.seriesAddsOpen(req.Context()), basePath, w.restore && w.days != 0}); err != nil {
 			http.Error(out, "Could not render family chat", http.StatusInternalServerError)
 			return
 		}
@@ -244,14 +296,18 @@ func (w *FamilyWeb) ServeHTTP(out http.ResponseWriter, req *http.Request) {
 		}
 		return
 	}
-	if req.Method != http.MethodPost || req.Header.Get("Origin") != origin ||
-		req.Header.Get("X-Marmalade-Token") != w.token ||
-		req.Header.Get("Content-Type") != "application/json" {
-		http.Error(out, "Forbidden", http.StatusForbidden)
+	if requestPath == "/family/api/login" {
+		if req.Method != http.MethodPost || req.Header.Get("Origin") != origin ||
+			req.Header.Get("Content-Type") != "application/json" ||
+			!w.validLoginCSRF(req.Header.Get("X-Marmalade-Token")) {
+			http.Error(out, "Forbidden", http.StatusForbidden)
+			return
+		}
+		w.handleLogin(out, req, clientIP)
 		return
 	}
-	if requestPath == "/family/api/login" {
-		w.handleLogin(out, req, clientIP)
+	if !familySensitivePath(requestPath) {
+		http.NotFound(out, req)
 		return
 	}
 	principal, ok := w.auth.principal(req)
@@ -262,6 +318,12 @@ func (w *FamilyWeb) ServeHTTP(out http.ResponseWriter, req *http.Request) {
 	cookie, err := req.Cookie(familyCookie)
 	if err != nil {
 		writeJSON(out, http.StatusUnauthorized, map[string]string{"error": "sign in required"})
+		return
+	}
+	if req.Method != http.MethodPost || req.Header.Get("Origin") != origin ||
+		req.Header.Get("Content-Type") != "application/json" ||
+		subtle.ConstantTimeCompare([]byte(req.Header.Get("X-Marmalade-Token")), []byte(w.sessionCSRF(cookie.Value))) != 1 {
+		http.Error(out, "Forbidden", http.StatusForbidden)
 		return
 	}
 	switch requestPath {
@@ -275,7 +337,7 @@ func (w *FamilyWeb) ServeHTTP(out http.ResponseWriter, req *http.Request) {
 			return
 		}
 		if !w.series.defaultSeriesAdds {
-			writeJSON(out, http.StatusForbidden, map[string]string{"error": "Series additions are paused."})
+			writeJSON(out, http.StatusForbidden, map[string]string{"error": "Series additions are paused, so nothing was added.", "code": "not_added"})
 			return
 		}
 		w.handleSeriesConfirm(out, req, cookie.Value, principal)
@@ -288,11 +350,49 @@ func (w *FamilyWeb) ServeHTTP(out http.ResponseWriter, req *http.Request) {
 	}
 }
 
+func familySensitivePath(requestPath string) bool {
+	switch requestPath {
+	case "/family/api/history", "/family/api/chat", "/family/api/series-confirm",
+		"/family/api/reset", "/family/api/logout":
+		return true
+	default:
+		return false
+	}
+}
+
+// Login tokens are signed rather than stored, so a mistyped password can be
+// retried and strangers loading the page cannot push out a family member's token.
+func (w *FamilyWeb) newLoginCSRF() string {
+	expires := strconv.FormatInt(w.auth.now().Add(familyLoginCSRFLifetime).Unix(), 10)
+	return expires + "." + w.csrfMAC("family-login-csrf", expires)
+}
+
+func (w *FamilyWeb) validLoginCSRF(token string) bool {
+	expires, mac, ok := strings.Cut(token, ".")
+	if !ok || !hmac.Equal([]byte(mac), []byte(w.csrfMAC("family-login-csrf", expires))) {
+		return false
+	}
+	unix, err := strconv.ParseInt(expires, 10, 64)
+	return err == nil && w.auth.now().Before(time.Unix(unix, 0))
+}
+
+func (w *FamilyWeb) sessionCSRF(sessionToken string) string {
+	return w.csrfMAC("family-csrf", sessionToken)
+}
+
+func (w *FamilyWeb) csrfMAC(purpose, value string) string {
+	mac := hmac.New(sha256.New, []byte(w.token))
+	_, _ = mac.Write([]byte(purpose + "\x00" + value))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
 func (w *FamilyWeb) handleHistory(out http.ResponseWriter, req *http.Request, token string, principal familyPrincipal) {
 	var input struct{}
 	if !decodeBody(out, req, &input) {
 		return
 	}
+	unlock := w.lockAccount(principal.userID)
+	defer unlock()
 	w.mu.Lock()
 	entry, ok := w.sessions[token]
 	w.mu.Unlock()
@@ -312,7 +412,7 @@ func (w *FamilyWeb) handleHistory(out http.ResponseWriter, req *http.Request, to
 		var err error
 		history, err = w.store.FamilyHistory(req.Context(), current.userID)
 		if err != nil {
-			writeJSON(out, http.StatusInternalServerError, map[string]string{"error": "could not load chat history"})
+			writeJSON(out, http.StatusInternalServerError, map[string]string{"error": "Couldn't load your earlier messages. Reload the page."})
 			return
 		}
 	}
@@ -334,26 +434,28 @@ func (w *FamilyWeb) handleLogin(out http.ResponseWriter, req *http.Request, clie
 	status, token := w.auth.loginFrom(input.UserID, input.Password, clientIP)
 	if status != http.StatusOK {
 		if status == http.StatusTooManyRequests {
-			writeJSON(out, status, map[string]string{"error": "too many attempts or active sessions; try again later"})
+			writeJSON(out, status, map[string]string{"error": "Too many sign-in attempts. Wait a few minutes and try again."})
 		} else if status == http.StatusUnauthorized {
-			writeJSON(out, status, map[string]string{"error": "incorrect sign-in"})
+			writeJSON(out, status, map[string]string{"error": "That name or password didn't match."})
 		} else {
-			writeJSON(out, status, map[string]string{"error": "could not sign in"})
+			writeJSON(out, status, map[string]string{"error": familySignInFailed})
 		}
 		return
 	}
 	conversation, err := randomToken()
 	if err != nil {
 		w.auth.revokeToken(token)
-		writeJSON(out, http.StatusInternalServerError, map[string]string{"error": "could not start chat"})
+		writeJSON(out, http.StatusInternalServerError, map[string]string{"error": familySignInFailed})
 		return
 	}
 	principal, ok := w.auth.principalToken(token)
 	if !ok {
 		w.auth.revokeToken(token)
-		writeJSON(out, http.StatusInternalServerError, map[string]string{"error": "could not start chat"})
+		writeJSON(out, http.StatusInternalServerError, map[string]string{"error": familySignInFailed})
 		return
 	}
+	unlock := w.lockAccount(principal.userID)
+	defer unlock()
 	w.mu.Lock()
 	now := w.auth.now()
 	var entry *familySessionEntry
@@ -375,10 +477,50 @@ func (w *FamilyWeb) handleLogin(out http.ResponseWriter, req *http.Request, clie
 		if session == nil {
 			w.mu.Unlock()
 			w.auth.revokeToken(token)
-			writeJSON(out, http.StatusInternalServerError, map[string]string{"error": "could not start chat"})
+			writeJSON(out, http.StatusInternalServerError, map[string]string{"error": familySignInFailed})
 			return
 		}
+		if w.restore && w.store != nil && w.days != 0 {
+			restorer, ok := session.(interface {
+				RestoreHistory(context.Context, []agent.Exchange) error
+			})
+			if !ok {
+				w.mu.Unlock()
+				w.auth.revokeToken(token)
+				writeJSON(out, http.StatusInternalServerError, map[string]string{"error": familySignInFailed})
+				return
+			}
+			if err := w.store.PurgeFamilyHistory(req.Context(), w.auth.now(), w.days); err != nil {
+				w.mu.Unlock()
+				w.auth.revokeToken(token)
+				writeJSON(out, http.StatusInternalServerError, map[string]string{"error": familySignInFailed})
+				return
+			}
+			history, err := w.store.FamilyHistory(req.Context(), principal.userID)
+			if err != nil {
+				w.mu.Unlock()
+				w.auth.revokeToken(token)
+				writeJSON(out, http.StatusInternalServerError, map[string]string{"error": familySignInFailed})
+				return
+			}
+			exchanges := make([]agent.Exchange, 0, len(history))
+			for _, exchange := range history {
+				exchanges = append(exchanges, agent.Exchange{Question: exchange.Question, Answer: exchange.Answer})
+			}
+			if err := restorer.RestoreHistory(req.Context(), exchanges); err != nil {
+				w.mu.Unlock()
+				w.auth.revokeToken(token)
+				writeJSON(out, http.StatusInternalServerError, map[string]string{"error": familySignInFailed})
+				return
+			}
+		}
 		entry = &familySessionEntry{userID: principal.userID, conversation: conversation, session: session}
+	}
+	if current, valid := w.auth.principalToken(token); !valid || current.userID != principal.userID {
+		w.mu.Unlock()
+		w.auth.revokeToken(token)
+		writeJSON(out, http.StatusUnauthorized, map[string]string{"error": "sign in required"})
+		return
 	}
 	w.sessions[token] = entry
 	w.expires[token] = principal.expires
@@ -395,9 +537,16 @@ func (w *FamilyWeb) handleChat(out http.ResponseWriter, req *http.Request, token
 		return
 	}
 	if strings.TrimSpace(input.Message) == "" || len(input.Message) > 4096 {
-		writeJSON(out, http.StatusBadRequest, map[string]string{"error": "message must be between 1 and 4096 bytes"})
+		writeJSON(out, http.StatusBadRequest, map[string]string{"error": "That message is empty or too long. Please shorten it."})
 		return
 	}
+	if !w.auth.startChat(principal.userID) {
+		writeJSON(out, http.StatusTooManyRequests, map[string]string{"error": "Marmalade is busy. Wait a minute and try again."})
+		return
+	}
+	defer w.auth.finishChat(principal.userID)
+	unlock := w.lockAccount(principal.userID)
+	defer unlock()
 	w.mu.Lock()
 	entry, ok := w.sessions[token]
 	w.mu.Unlock()
@@ -405,11 +554,6 @@ func (w *FamilyWeb) handleChat(out http.ResponseWriter, req *http.Request, token
 		writeJSON(out, http.StatusUnauthorized, map[string]string{"error": "sign in required"})
 		return
 	}
-	if !w.auth.startChat(principal.userID) {
-		writeJSON(out, http.StatusTooManyRequests, map[string]string{"error": "too many requests; wait a minute"})
-		return
-	}
-	defer w.auth.finishChat(principal.userID)
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	current, ok := w.auth.principalToken(token)
@@ -475,7 +619,7 @@ func (w *FamilyWeb) handleChat(out http.ResponseWriter, req *http.Request, token
 			saveErr = w.store.PurgeFamilyHistory(saveCtx, time.Now(), w.days)
 		}
 		if saveErr != nil {
-			writeJSON(out, http.StatusBadGateway, map[string]string{"error": "the family response could not be saved"})
+			writeJSON(out, http.StatusBadGateway, map[string]string{"error": "Marmalade couldn't save that answer. Try again, or tell the owner."})
 			return
 		}
 	}
@@ -491,6 +635,8 @@ func (w *FamilyWeb) handleChat(out http.ResponseWriter, req *http.Request, token
 }
 
 func (w *FamilyWeb) handleSeriesConfirm(out http.ResponseWriter, req *http.Request, token string, principal familyPrincipal) {
+	unlock := w.lockAccount(principal.userID)
+	defer unlock()
 	w.mu.Lock()
 	entry, ok := w.sessions[token]
 	w.mu.Unlock()
@@ -509,6 +655,8 @@ func (w *FamilyWeb) handleSeriesConfirm(out http.ResponseWriter, req *http.Reque
 }
 
 func (w *FamilyWeb) handleReset(out http.ResponseWriter, req *http.Request, token string, principal familyPrincipal) {
+	unlock := w.lockAccount(principal.userID)
+	defer unlock()
 	w.mu.Lock()
 	entry, ok := w.sessions[token]
 	w.mu.Unlock()
@@ -525,16 +673,16 @@ func (w *FamilyWeb) handleReset(out http.ResponseWriter, req *http.Request, toke
 	}
 	conversation, err := randomToken()
 	if err != nil {
-		writeJSON(out, http.StatusInternalServerError, map[string]string{"error": "conversation could not be restarted"})
+		writeJSON(out, http.StatusInternalServerError, map[string]string{"error": familyDeleteFailed})
 		return
 	}
 	if err := entry.session.Reset(req.Context()); err != nil {
-		writeJSON(out, http.StatusBadGateway, map[string]string{"error": "conversation could not be cleared"})
+		writeJSON(out, http.StatusBadGateway, map[string]string{"error": familyDeleteFailed})
 		return
 	}
 	if w.store != nil {
 		if err := w.store.DeleteFamilyHistory(req.Context(), entry.userID); err != nil {
-			writeJSON(out, http.StatusInternalServerError, map[string]string{"error": "conversation could not be deleted"})
+			writeJSON(out, http.StatusInternalServerError, map[string]string{"error": familyDeleteFailed})
 			return
 		}
 	}
@@ -543,6 +691,8 @@ func (w *FamilyWeb) handleReset(out http.ResponseWriter, req *http.Request, toke
 }
 
 func (w *FamilyWeb) handleLogout(out http.ResponseWriter, _ *http.Request, token string, principal familyPrincipal) {
+	unlock := w.lockAccount(principal.userID)
+	defer unlock()
 	w.mu.Lock()
 	entry, ok := w.sessions[token]
 	w.mu.Unlock()
@@ -593,30 +743,32 @@ button{font:inherit;min-height:44px;padding:.5rem 1rem;margin:.5rem .5rem 0 0}
 const familyLoginPage = `{{define "family-login"}}<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Marmalade family sign in</title>{{template "family-style" .}}</head><body><h1>Marmalade family</h1>
-<p><label for="userid">Family name</label></p><input id="userid" autocomplete="username" maxlength="128">
-<p><label for="password">Password</label></p><input id="password" type="password" autocomplete="current-password" maxlength="1024">
-<div><button id="signin">Sign in</button></div><p id="status" role="alert"></p>
+<form id="form" method="post">
+<p><label for="userid">Family name</label></p><input id="userid" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="128" required>
+<p><label for="password">Password</label></p><input id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required>
+<div><button id="signin" type="submit">Sign in</button></div></form><p id="status" role="alert"></p>
 <script nonce="{{.Token}}">
-const token={{.Token}},base={{.BasePath}},userid=document.getElementById("userid"),password=document.getElementById("password"),signin=document.getElementById("signin"),statusLine=document.getElementById("status");
-async function login(){signin.disabled=true;statusLine.textContent="";try{const r=await fetch(base+"/family/api/login",{method:"POST",headers:{"Content-Type":"application/json","X-Marmalade-Token":token},body:JSON.stringify({user_id:userid.value,password:password.value})});if(r.ok){location.reload();return}const d=await r.json().catch(()=>({}));statusLine.textContent=d.error||"Sign in failed"}catch(e){statusLine.textContent="Could not connect. Try again later."}finally{signin.disabled=false}}
-signin.onclick=login;password.onkeydown=e=>{if(e.key==="Enter")login()};
+const csrf={{.CSRF}},base={{.BasePath}},form=document.getElementById("form"),userid=document.getElementById("userid"),password=document.getElementById("password"),signin=document.getElementById("signin"),statusLine=document.getElementById("status");
+async function login(){signin.disabled=true;statusLine.textContent="";try{const r=await fetch(base+"/family/api/login",{method:"POST",headers:{"Content-Type":"application/json","X-Marmalade-Token":csrf},body:JSON.stringify({user_id:userid.value.trim(),password:password.value.trim()})});if(r.ok){location.reload();return}if(r.status===403){statusLine.textContent="This page expired. Reloading...";setTimeout(()=>location.reload(),1500);return}const d=await r.json().catch(()=>({}));statusLine.textContent=d.error||"Sign in failed"}catch(e){statusLine.textContent="Could not connect. Try again later."}finally{signin.disabled=false}}
+form.onsubmit=e=>{e.preventDefault();login()};
 </script></body></html>{{end}}`
 
 const familyPage = `{{define "family-chat"}}<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Marmalade family chat</title>{{template "family-style" .}}</head><body><h1>Marmalade family</h1>
-{{if .AllowAdd}}<p>Ask a media question or request a series. A series is only added after you confirm.</p>{{else if .HouseholdMedia}}<p>Ask a media question. Series additions are paused.</p>{{else}}<p>Read-only media questions. The curated catalog does not establish current availability. Media requests stay in Jellyseerr/Seerr.</p>{{end}}
-<p>Up to 100 recent exchanges are shown for reference; chat may not remember them after everyone signs out or Marmalade restarts.</p>
-<main id="messages" aria-live="polite"></main><textarea id="input" maxlength="4096" aria-label="Message"></textarea>
+{{if .AllowAdd}}<p>Ask a media question, or ask to add a series (for example "add the series Jury Duty"). Nothing is added until you confirm.</p>{{else if .HouseholdMedia}}<p>Ask a media question. Series additions are paused.</p>{{else}}<p>Read-only media questions. The curated catalog does not establish current availability. Media requests stay in Jellyseerr/Seerr.</p>{{end}}
+{{if .RestoreHistory}}<p>Your recent chats are saved, and the owner can read them. Marmalade remembers your last few questions.</p>{{else}}<p>Marmalade may not remember earlier questions after you sign out or it restarts.</p>{{end}}
+<main id="messages" aria-live="polite"></main><textarea id="input" maxlength="4096" aria-label="Message" placeholder="Ask about a show or movie"></textarea>
 <div><button id="send">Send</button><button id="clear">Delete conversation</button><button id="logout">Sign out</button></div>
 <p id="status" role="status"></p>
 <script nonce="{{.Token}}">
-const token={{.Token}},base={{.BasePath}},messages=document.getElementById("messages"),input=document.getElementById("input"),send=document.getElementById("send"),clear=document.getElementById("clear"),logout=document.getElementById("logout"),statusLine=document.getElementById("status");
-function add(who,text){const p=document.createElement("div");p.className="entry";p.textContent=who+": "+text;messages.appendChild(p)}
-async function post(path,data){let r;try{r=await fetch(base+path,{method:"POST",headers:{"Content-Type":"application/json","X-Marmalade-Token":token},body:JSON.stringify(data)})}catch(e){const error=new Error("Could not connect. Try again later.");error.networkFailure=true;throw error}if(r.status===401){location.reload();throw new Error("Sign in required")}const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||"Request failed");return d}
-function confirmation(c){const box=document.createElement("div"),label=document.createElement("p"),yes=document.createElement("button"),no=document.createElement("button");box.className="confirmation";box.setAttribute("role","group");box.setAttribute("aria-label","Confirm series addition");label.textContent="Add "+c.title+(c.year?" ("+c.year+")":"")+"?";yes.textContent="Confirm add";no.textContent="Cancel";box.append(label,yes,no);messages.appendChild(box);no.onclick=()=>box.remove();yes.onclick=async()=>{yes.disabled=true;no.disabled=true;try{const d=await post("/family/api/series-confirm",{proposal_id:c.proposal_id});box.remove();add("Marmalade",d.status==="accepted"?"The series was added. It may take time to appear.":"It is not clear whether the series was added. Do not retry; ask the owner to check.")}catch(e){box.remove();statusLine.textContent=e.networkFailure?"The result is unclear. Do not retry; ask the owner to check.":e.message+" If the connection was interrupted, do not retry until the owner checks."}}}
+const csrf={{.CSRF}},base={{.BasePath}},messages=document.getElementById("messages"),input=document.getElementById("input"),send=document.getElementById("send"),clear=document.getElementById("clear"),logout=document.getElementById("logout"),statusLine=document.getElementById("status");
+function show(element){messages.appendChild(element);element.scrollIntoView({block:"nearest"})}
+function add(who,text){const p=document.createElement("div");p.className="entry";p.textContent=who+": "+text;show(p)}
+async function post(path,data){let r;try{r=await fetch(base+path,{method:"POST",headers:{"Content-Type":"application/json","X-Marmalade-Token":csrf},body:JSON.stringify(data)})}catch(e){throw new Error("Could not connect. Try again later.")}if(r.status===401&&path!=="/family/api/series-confirm"){location.reload();throw new Error("Sign in required")}const d=await r.json().catch(()=>({}));if(!r.ok){const error=new Error(d.error||"Something went wrong. Reload the page and try again.");error.code=d.code;throw error}return d}
+function confirmation(c){const box=document.createElement("div"),label=document.createElement("p"),yes=document.createElement("button"),no=document.createElement("button");box.className="confirmation";box.setAttribute("role","group");box.setAttribute("aria-label","Confirm series addition");label.textContent="Add "+c.title+(c.year?" ("+c.year+")":"")+"?";yes.textContent="Confirm add";no.textContent="Cancel";box.append(label,yes,no);show(box);no.onclick=()=>box.remove();yes.onclick=async()=>{yes.disabled=true;no.disabled=true;statusLine.textContent="Adding...";try{const d=await post("/family/api/series-confirm",{proposal_id:c.proposal_id});box.remove();statusLine.textContent="";add("Marmalade",d.status==="accepted"?"Added. It may take a while to show up.":"It is not clear whether the series was added. Do not retry; ask the owner to check.")}catch(e){box.remove();statusLine.textContent=e.code==="not_added"||e.code==="series_already_exists"?e.message:"The result is unclear. Do not retry; ask the owner to check."}}}
 send.disabled=true;clear.disabled=true;post("/family/api/history",{}).then(d=>{for(const exchange of d.history){add("You",exchange.question);add("Marmalade",exchange.answer)}}).catch(e=>{statusLine.textContent=e.message}).finally(()=>{send.disabled=false;clear.disabled=false});
-send.onclick=async()=>{const text=input.value.trim();if(!text)return;input.value="";add("You",text);send.disabled=true;clear.disabled=true;statusLine.textContent="";try{const d=await post("/family/api/chat",{message:text});add("Marmalade",d.answer);if(d.confirmation)confirmation(d.confirmation)}catch(e){statusLine.textContent=e.message}finally{send.disabled=false;clear.disabled=false}};
-clear.onclick=async()=>{clear.disabled=true;send.disabled=true;try{await post("/family/api/reset",{});messages.replaceChildren();statusLine.textContent="Conversation deleted"}catch(e){statusLine.textContent=e.message}finally{clear.disabled=false;send.disabled=false}};
+send.onclick=async()=>{const text=input.value.trim();if(!text)return;input.value="";add("You",text);send.disabled=true;clear.disabled=true;statusLine.textContent="Marmalade is checking...";try{const d=await post("/family/api/chat",{message:text});statusLine.textContent="";add("Marmalade",d.answer);if(d.confirmation)confirmation(d.confirmation)}catch(e){statusLine.textContent=e.message;if(!input.value)input.value=text}finally{send.disabled=false;clear.disabled=false}};
+clear.onclick=async()=>{if(!window.confirm("Delete your whole conversation? This can't be undone."))return;clear.disabled=true;send.disabled=true;try{await post("/family/api/reset",{});messages.replaceChildren();statusLine.textContent="Conversation deleted"}catch(e){statusLine.textContent=e.message}finally{clear.disabled=false;send.disabled=false}};
 logout.onclick=async()=>{try{await post("/family/api/logout",{});location.reload()}catch(e){statusLine.textContent=e.message}};
 </script></body></html>{{end}}`

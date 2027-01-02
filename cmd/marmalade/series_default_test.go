@@ -22,10 +22,10 @@ import (
 )
 
 func TestServeHouseholdLoopbackUsesAccountsAndHidesAdmin(t *testing.T) {
-	service := config.Service{URL: "http://127.0.0.1:1", APIKey: "fake-key", Username: "fake-user", Password: "fake-password"}
+	service := config.Service{URL: "http://127.0.0.1:1", APIKey: "media-api-key-sentinel", Username: "fake-user", Password: "fake-password"}
 	cfg := config.Config{
 		Sonarr: service, Radarr: service, Prowlarr: service, Jellyfin: service,
-		SABnzbd: service, QBittorrent: service, OpenAIKey: "fake-key", OpenAIMonthlyBudgetUSD: 1,
+		SABnzbd: service, QBittorrent: service, OpenAIKey: "openai-api-key-sentinel", OpenAIMonthlyBudgetUSD: 1,
 	}
 	dir := t.TempDir()
 	statePath := filepath.Join(dir, "state.sqlite")
@@ -78,9 +78,12 @@ func TestServeHouseholdLoopbackUsesAccountsAndHidesAdmin(t *testing.T) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	matches := regexp.MustCompile(`const token=("[^"]+")`).FindSubmatch(page)
+	matches := regexp.MustCompile(`const csrf=("[^"]+")`).FindSubmatch(page)
 	if len(matches) != 2 {
 		t.Fatalf("household sign-in page did not start: %s", page)
+	}
+	if strings.Contains(string(page), string(service.APIKey)) || strings.Contains(string(page), string(cfg.OpenAIKey)) {
+		t.Fatal("household sign-in page exposed an upstream API key")
 	}
 	var token string
 	if err := json.Unmarshal(matches[1], &token); err != nil {
@@ -105,6 +108,29 @@ func TestServeHouseholdLoopbackUsesAccountsAndHidesAdmin(t *testing.T) {
 	cookies := response.Cookies()
 	if len(cookies) == 0 {
 		t.Fatal("login did not issue a session cookie")
+	}
+	req, err = http.NewRequest(http.MethodGet, address+"/family", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cookie := range cookies {
+		req.AddCookie(cookie)
+	}
+	response, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	familyPage, err := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	if err != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("authenticated family page failed: status=%d err=%v", response.StatusCode, err)
+	}
+	matches = regexp.MustCompile(`const csrf=("[^"]+")`).FindSubmatch(familyPage)
+	if len(matches) != 2 {
+		t.Fatalf("authenticated page did not expose a session CSRF token: %s", familyPage)
+	}
+	if err := json.Unmarshal(matches[1], &token); err != nil {
+		t.Fatal(err)
 	}
 	req, err = http.NewRequest(http.MethodPost, address+"/family/api/series-confirm", strings.NewReader(`{"proposal_id":"test"}`))
 	if err != nil {

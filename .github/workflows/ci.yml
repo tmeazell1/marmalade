@@ -8,6 +8,31 @@ permissions:
   contents: read
 
 jobs:
+  linux-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build Linux amd64 package
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o dist/marmalade-linux-amd64 ./cmd/marmalade
+          git rev-parse HEAD > dist/SOURCE_REVISION
+          cd dist
+          sha256sum marmalade-linux-amd64 > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: marmalade-linux-amd64-${{ github.sha }}
+          path: |
+            dist/marmalade-linux-amd64
+            dist/SHA256SUMS
+            dist/SOURCE_REVISION
+          if-no-files-found: error
+          retention-days: 7
+
   test:
     runs-on: ubuntu-latest
     steps:

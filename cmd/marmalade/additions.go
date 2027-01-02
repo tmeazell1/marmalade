@@ -16,7 +16,8 @@ import (
 	"github.com/tmeazell1/marmalade/internal/store"
 )
 
-func disableLiveActions(ctx context.Context, o options, out, errOut io.Writer) int {
+// setSeriesPause is the owner's kill switch; it needs no service configuration.
+func setSeriesPause(ctx context.Context, o options, out, errOut io.Writer) int {
 	path, err := dataPath(o.statePath, "state.sqlite")
 	if err != nil {
 		report(errOut, "History error:", err)
@@ -28,11 +29,15 @@ func disableLiveActions(ctx context.Context, o options, out, errOut io.Writer) i
 		return 1
 	}
 	defer func() { _ = state.Close() }()
-	if err := state.SetLiveActionsEnabled(ctx, false, time.Now()); err != nil {
-		report(errOut, "Could not disable live actions:", err)
+	if err := state.SetSeriesAddsPaused(ctx, o.disableLiveSeries, time.Now()); err != nil {
+		report(errOut, "Could not change the series-add pause:", err)
 		return 1
 	}
-	report(out, "Live additions and other live actions are disabled. An already claimed action may still finish.")
+	if o.disableLiveSeries {
+		report(out, "Series additions are paused, including after restarts. An addition already being sent may still finish. To resume, run additions --enable and restart Marmalade.")
+	} else {
+		report(out, "The pause is removed. Restart Marmalade to resume series additions.")
+	}
 	return 0
 }
 

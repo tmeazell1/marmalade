@@ -3,14 +3,33 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"fmt"
 	"io"
+	"math/big"
+	"strings"
 
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/tmeazell1/marmalade/internal/store"
 )
+
+// newAccountPassword returns 16 random characters in groups of four, without
+// lookalikes, so it can be typed on a phone (about 79 bits).
+func newAccountPassword() (string, error) {
+	const alphabet = "abcdefghjkmnpqrstuvwxyz23456789"
+	var password strings.Builder
+	for i := range 16 {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(alphabet))))
+		if err != nil {
+			return "", err
+		}
+		if i > 0 && i%4 == 0 {
+			password.WriteByte('-')
+		}
+		password.WriteByte(alphabet[n.Int64()])
+	}
+	return password.String(), nil
+}
 
 func runUsers(ctx context.Context, o options, out, errOut io.Writer) int {
 	actions := 0
@@ -42,6 +61,10 @@ func runUsers(ctx context.Context, o options, out, errOut io.Writer) int {
 		accounts, err := state.HouseholdAccounts(ctx)
 		if err != nil {
 			report(errOut, "Account error:", err)
+			return 1
+		}
+		if err := state.RecordHouseholdAdminListing(ctx); err != nil {
+			report(errOut, "Account audit error:", err)
 			return 1
 		}
 		if len(accounts) == 0 {
@@ -83,12 +106,11 @@ func runUsers(ctx context.Context, o options, out, errOut io.Writer) int {
 		return 0
 	}
 
-	passwordBytes := make([]byte, 24)
-	if _, err := rand.Read(passwordBytes); err != nil {
+	password, err := newAccountPassword()
+	if err != nil {
 		report(errOut, "Could not generate an account password.")
 		return 1
 	}
-	password := base64.RawURLEncoding.EncodeToString(passwordBytes)
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		report(errOut, "Could not protect the account password.")

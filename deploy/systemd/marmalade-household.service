@@ -1,0 +1,23 @@
+[Unit]
+Description=Marmalade household chat (loopback, published by Ultra Nginx)
+After=network.target
+
+[Service]
+Type=simple
+UMask=0077
+WorkingDirectory=%h/.config/marmalade
+Environment=MARMALADE_PORT=40414
+Environment=MARMALADE_BASE_PATH=/marmalade
+Environment=MARMALADE_PUBLIC_ORIGIN=
+Environment=MARMALADE_SERVE_FLAGS=--disable-live-series-add
+EnvironmentFile=%h/.config/marmalade/server.env
+ExecStart=%h/.local/opt/marmalade/current/marmalade serve --household-loopback --port ${MARMALADE_PORT} --public-origin ${MARMALADE_PUBLIC_ORIGIN} --base-path ${MARMALADE_BASE_PATH} --tls-cert %h/.config/marmalade/backend.crt --tls-key %h/.config/marmalade/backend.key $MARMALADE_SERVE_FLAGS
+Restart=on-failure
+RestartSec=5s
+RestartPreventExitStatus=2
+TimeoutStopSec=30s
+StandardOutput=append:%h/.local/state/marmalade/marmalade.log
+StandardError=append:%h/.local/state/marmalade/marmalade.log
+
+[Install]
+WantedBy=default.target
