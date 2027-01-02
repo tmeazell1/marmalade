@@ -24,7 +24,7 @@ jobs:
       - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
       - run: docker compose --env-file compose-vars.txt -f docker-compose.dev.yml -p marmalade-test config --quiet
         working-directory: deploy
-      - uses: golangci/golangci-lint-action@v8
+      - uses: golangci/golangci-lint-action@v9
         with:
           version: latest
       - uses: gitleaks/gitleaks-action@v2
